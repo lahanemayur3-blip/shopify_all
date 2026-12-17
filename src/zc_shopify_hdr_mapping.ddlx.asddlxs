@@ -1,0 +1,42 @@
+@Metadata.layer: #CUSTOMER
+@UI.headerInfo: { typeName: 'Shopify Order', typeNamePlural: 'Shopify Orders',
+                  title: { value: 'ShopifyOrderId' }, description: { value: 'OrderNumber' } }
+annotate entity ZC_SHOPIFY_HDR_MAPPING with
+{
+  @UI.facet: [
+    { id: 'General', purpose: #STANDARD, type: #IDENTIFICATION_REFERENCE, label: 'Order',       position: 10 },
+    { id: 'SapMap',  purpose: #STANDARD, type: #FIELDGROUP_REFERENCE,     label: 'SAP Mapping', position: 20, targetQualifier: 'SapMap' },
+    { id: 'Items',   purpose: #STANDARD, type: #LINEITEM_REFERENCE,       label: 'Line Items',  position: 30, targetElement: '_Item' } ]
+  @UI: { lineItem:       [{ position: 10 },
+                          { type: #FOR_ACTION, dataAction: 'createSalesOrder', label: 'Create Sales Order' }],
+         identification: [{ position: 10 },
+                          { type: #FOR_ACTION, dataAction: 'createSalesOrder', label: 'Create Sales Order' }],
+         selectionField: [{ position: 10 }] }
+  ShopifyOrderId;
+  @UI: { lineItem: [{ position: 20 }], identification: [{ position: 20 }], selectionField: [{ position: 20 }] }
+  OrderNumber;
+  @UI: { lineItem: [{ position: 25 }], identification: [{ position: 25 }], selectionField: [{ position: 25 }] }
+  Method;
+  @UI: { lineItem: [{ position: 30 }], identification: [{ position: 30 }] }
+  CreatedAt;
+  @UI: { lineItem: [{ position: 40 }], identification: [{ position: 40 }] }
+  CurrentTotalPrice;
+  @UI: { lineItem: [{ position: 50 }], identification: [{ position: 50 }] }
+  BillingName;
+  @UI: { lineItem: [{ position: 60 }], identification: [{ position: 60 }], selectionField: [{ position: 30 }] }
+  SalesOrder;
+  @UI: { lineItem: [{ position: 70 }], identification: [{ position: 70 }], selectionField: [{ position: 40 }] }
+  SoStatus;
+  @UI: { lineItem: [{ position: 80 }], identification: [{ position: 80 }] }
+  SoMessage;
+  @UI.fieldGroup: [{ qualifier: 'SapMap', position: 10 }]
+  SalesOrderType;
+  @UI.fieldGroup: [{ qualifier: 'SapMap', position: 20 }]
+  SalesOrganization;
+  @UI.fieldGroup: [{ qualifier: 'SapMap', position: 30 }]
+  DistributionChannel;
+  @UI.fieldGroup: [{ qualifier: 'SapMap', position: 40 }]
+  Division;
+  @UI.fieldGroup: [{ qualifier: 'SapMap', position: 50 }]
+  SoldToParty;
+}

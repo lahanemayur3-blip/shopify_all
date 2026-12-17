@@ -1,0 +1,6 @@
+CLASS zbp_i_shopify_order DEFINITION PUBLIC ABSTRACT FINAL
+  FOR BEHAVIOR OF zi_shopify_order.
+ENDCLASS.
+
+CLASS zbp_i_shopify_order IMPLEMENTATION.
+ENDCLASS.

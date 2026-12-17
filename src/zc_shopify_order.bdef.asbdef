@@ -1,0 +1,11 @@
+projection;
+strict ( 2 );
+
+define behavior for ZC_SHOPIFY_ORDER alias ShopifyOrder
+{
+  use create;
+  use update;
+  use action createSalesOrder;
+  use action updateSalesOrder;
+  use action cancelSalesOrder;
+}

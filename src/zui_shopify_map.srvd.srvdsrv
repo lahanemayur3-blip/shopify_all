@@ -1,0 +1,5 @@
+@EndUserText.label: 'Shopify order inbound - UI service'
+define service ZUI_SHOPIFY_map {
+  expose ZC_SHOPIFY_HDR_MAPPING  as ShopifyOrder;
+  expose ZC_SHOPIFY_ITEM_MAPPING as ShopifyOrderItem;
+}

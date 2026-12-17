@@ -1,0 +1,47 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<abapGit version="v1.0.0" serializer="LCL_OBJECT_DOMA" serializer_version="v1.0.0">
+ <asx:abap xmlns:asx="http://www.sap.com/abapxml" version="1.0">
+  <asx:values>
+   <DD01V>
+    <DOMNAME>ZD_SHOPIFY_ACTION</DOMNAME>
+    <DDLANGUAGE>E</DDLANGUAGE>
+    <DATATYPE>CHAR</DATATYPE>
+    <LENG>000010</LENG>
+    <OUTPUTLEN>000010</OUTPUTLEN>
+    <VALEXI>X</VALEXI>
+    <DDTEXT>fixed values CREATE, EDIT, UPDATE and CANCEL</DDTEXT>
+    <DOMMASTER>E</DOMMASTER>
+   </DD01V>
+   <DD07V_TAB>
+    <DD07V>
+     <DOMNAME>ZD_SHOPIFY_ACTION</DOMNAME>
+     <VALPOS>0001</VALPOS>
+     <DDLANGUAGE>E</DDLANGUAGE>
+     <DOMVALUE_L>CREATE</DOMVALUE_L>
+     <DDTEXT>Create</DDTEXT>
+    </DD07V>
+    <DD07V>
+     <DOMNAME>ZD_SHOPIFY_ACTION</DOMNAME>
+     <VALPOS>0002</VALPOS>
+     <DDLANGUAGE>E</DDLANGUAGE>
+     <DOMVALUE_L>EDIT</DOMVALUE_L>
+     <DDTEXT>Edit</DDTEXT>
+    </DD07V>
+    <DD07V>
+     <DOMNAME>ZD_SHOPIFY_ACTION</DOMNAME>
+     <VALPOS>0003</VALPOS>
+     <DDLANGUAGE>E</DDLANGUAGE>
+     <DOMVALUE_L>UPDATE</DOMVALUE_L>
+     <DDTEXT>Update</DDTEXT>
+    </DD07V>
+    <DD07V>
+     <DOMNAME>ZD_SHOPIFY_ACTION</DOMNAME>
+     <VALPOS>0004</VALPOS>
+     <DDLANGUAGE>E</DDLANGUAGE>
+     <DOMVALUE_L>CANCEL</DOMVALUE_L>
+     <DDTEXT>Cancel</DDTEXT>
+    </DD07V>
+   </DD07V_TAB>
+  </asx:values>
+ </asx:abap>
+</abapGit>

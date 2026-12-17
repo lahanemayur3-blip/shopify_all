@@ -1,0 +1,20 @@
+@Metadata.layer: #CUSTOMER
+@UI.headerInfo: { typeName: 'Line Item', typeNamePlural: 'Line Items', title: { value: 'LineItemId' } }
+annotate entity ZC_SHOPIFY_ITEM_MAPPING with
+{
+  @UI.facet: [{ id: 'Item', purpose: #STANDARD, type: #IDENTIFICATION_REFERENCE, label: 'Line Item', position: 10 }]
+  @UI.hidden: true
+  Uuid;
+  @UI: { lineItem: [{ position: 10 }], identification: [{ position: 10 }] }
+  LineItemId;
+  @UI: { lineItem: [{ position: 20 }], identification: [{ position: 20 }] }
+  Sku;
+  @UI: { lineItem: [{ position: 30 }], identification: [{ position: 30 }] }
+  Product;
+  @UI: { lineItem: [{ position: 40 }], identification: [{ position: 40 }] }
+  LineItemQuantity;
+  @UI: { lineItem: [{ position: 50 }], identification: [{ position: 50 }] }
+  LocationId;
+  @UI: { lineItem: [{ position: 60 }], identification: [{ position: 60 }] }
+  Plant;
+}

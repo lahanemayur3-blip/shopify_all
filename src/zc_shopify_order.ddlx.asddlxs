@@ -1,0 +1,137 @@
+@Metadata.layer: #CUSTOMER
+@UI.headerInfo: {
+  typeName: 'Shopify Order',
+  typeNamePlural: 'Shopify Orders',
+  title: { type: #STANDARD, value: 'ShopifyOrderId' },
+  description: { type: #STANDARD, value: 'OrderNumber' }
+}
+annotate view ZC_SHOPIFY_ORDER with
+{
+  @UI.facet: [
+    { id: 'General',  purpose: #STANDARD, type: #IDENTIFICATION_REFERENCE,
+      label: 'Order', position: 10 },
+    { id: 'Item',     purpose: #STANDARD, type: #FIELDGROUP_REFERENCE,
+      label: 'Item', targetQualifier: 'Item', position: 15 },
+    { id: 'Billing',  purpose: #STANDARD, type: #FIELDGROUP_REFERENCE,
+      label: 'Billing', targetQualifier: 'Billing', position: 20 },
+    { id: 'Shipping', purpose: #STANDARD, type: #FIELDGROUP_REFERENCE,
+      label: 'Shipping', targetQualifier: 'Shipping', position: 30 }
+  ]
+
+  @UI.hidden: true
+  Uuid;
+
+  @UI.lineItem: [ { position: 10 },
+                  { type: #FOR_ACTION, dataAction: 'createSalesOrder',
+                    label: 'Create Sales Order', invocationGrouping: #ISOLATED } ]
+  @UI.identification: [ { position: 10 },
+                        { type: #FOR_ACTION, dataAction: 'createSalesOrder',
+                          label: 'Create Sales Order', invocationGrouping: #ISOLATED } ]
+  @UI.selectionField: [ { position: 10 } ]
+  @EndUserText.label: 'Shopify Order ID'
+  ShopifyOrderId;
+
+  @UI.lineItem: [ { position: 20 } ]
+  @UI.identification: [ { position: 20 } ]
+  @UI.selectionField: [ { position: 20 } ]
+  @EndUserText.label: 'Order Number'
+  OrderNumber;
+
+  @UI: { lineItem: [ { position: 25 } ], selectionField: [ { position: 15 } ] }
+  @EndUserText.label: 'Action'
+  ActionCategory;
+
+  @UI.lineItem: [ { position: 30 } ]
+  @UI.identification: [ { position: 30 } ]
+  @EndUserText.label: 'Created At'
+  CreatedAt;
+
+  @UI.lineItem: [ { position: 40 } ]
+  @UI.identification: [ { position: 40 } ]
+  @EndUserText.label: 'Customer Email'
+  CustomerEmail;
+
+  @UI.lineItem: [ { position: 70 } ]
+  @UI.identification: [ { position: 70 } ]
+  @UI.selectionField: [ { position: 30 } ]
+  @EndUserText.label: 'Sales Order'
+  SalesOrder;
+
+  @UI.lineItem: [ { position: 80, criticality: 'SoStatus' } ]
+  @UI.identification: [ { position: 80 } ]
+  @UI.selectionField: [ { position: 40 } ]
+  @EndUserText.label: 'SO Status'
+  SoStatus;
+
+  @UI.identification: [ { position: 90 } ]
+  @EndUserText.label: 'Status Message'
+  SoMessage;
+
+  // --- Item Section ---
+  @UI.fieldGroup: [ { qualifier: 'Item', position: 10 } ]
+  @EndUserText.label: 'Line Item ID'
+  LineItemId;
+
+  @UI.fieldGroup: [ { qualifier: 'Item', position: 20 } ]
+  @EndUserText.label: 'Product ID'
+  ProductId;
+
+//  @UI.lineItem: [ { position: 50 } ]
+//  @UI.fieldGroup: [ { qualifier: 'Item', position: 30 } ]
+//  @EndUserText.label: 'SKU'
+  @UI.identification: [ { position: 45 } ]
+  @UI.fieldGroup: [ { qualifier: 'Item', position: 30 } ]
+  @EndUserText.label: 'SKU'
+  Sku;
+
+  @UI.lineItem: [ { position: 60 } ]
+  @UI.fieldGroup: [ { qualifier: 'Item', position: 40 } ]
+  @EndUserText.label: 'Quantity'
+  LineItemQuantity;
+
+  @UI.fieldGroup: [ { qualifier: 'Item', position: 50 } ]
+  @EndUserText.label: 'Fulfillable Quantity'
+  LineItemFulfillableQty;
+
+  // --- Billing Section ---
+  @UI.fieldGroup: [ { qualifier: 'Billing', position: 10 } ]
+  @EndUserText.label: 'Billing Name'
+  BillingName;
+
+  @UI.fieldGroup: [ { qualifier: 'Billing', position: 20 } ]
+  @EndUserText.label: 'Billing Address'
+  BillingAddress1;
+
+  @UI.fieldGroup: [ { qualifier: 'Billing', position: 30 } ]
+  @EndUserText.label: 'Billing City'
+  BillingCity;
+
+  @UI.fieldGroup: [ { qualifier: 'Billing', position: 40 } ]
+  @EndUserText.label: 'Billing Zip Code'
+  BillingZip;
+
+  @UI.fieldGroup: [ { qualifier: 'Billing', position: 50 } ]
+  @EndUserText.label: 'Billing Phone'
+  BillingPhone;
+
+  // --- Shipping Section ---
+  @UI.fieldGroup: [ { qualifier: 'Shipping', position: 10 } ]
+  @EndUserText.label: 'Shipping Name'
+  ShippingName;
+
+  @UI.fieldGroup: [ { qualifier: 'Shipping', position: 20 } ]
+  @EndUserText.label: 'Shipping Address'
+  ShippingAddress1;
+
+  @UI.fieldGroup: [ { qualifier: 'Shipping', position: 30 } ]
+  @EndUserText.label: 'Shipping City'
+  ShippingCity;
+
+  @UI.fieldGroup: [ { qualifier: 'Shipping', position: 40 } ]
+  @EndUserText.label: 'Shipping Zip Code'
+  ShippingZip;
+
+  @UI.fieldGroup: [ { qualifier: 'Shipping', position: 50 } ]
+  @EndUserText.label: 'Shipping Phone'
+  ShippingPhone;
+}

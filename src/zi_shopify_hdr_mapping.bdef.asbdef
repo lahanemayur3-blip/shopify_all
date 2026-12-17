@@ -1,0 +1,27 @@
+// Records are written by the inbound interface. This BO only reads them and, through the
+// action, writes sales_order / so_status / so_message back to zshopify_order (all lines of the order).
+managed implementation in class zbp_i_shopify_hdr_mapping unique;
+strict ( 2 );
+
+define behavior for ZI_SHOPIFY_HDR_MAPPING alias ShopifyOrder
+with unmanaged save
+lock master unmanaged
+authorization master ( global )
+{
+  internal update;          // only the action (IN LOCAL MODE) can change status fields
+  association _Item;
+
+  action ( features : instance ) createSalesOrder result [1] $self;
+
+  field ( readonly ) ShopifyOrderId, Method, UpdatedDate, UpdatedTime;
+}
+
+define behavior for ZI_SHOPIFY_ITEM_MAPPING alias ShopifyOrderItem
+with unmanaged save
+lock dependent by _Header
+authorization dependent by _Header
+{
+  association _Header;
+
+  field ( readonly ) Uuid, ShopifyOrderId, Method, UpdatedDate, UpdatedTime;
+}

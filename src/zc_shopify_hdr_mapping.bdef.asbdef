@@ -1,0 +1,13 @@
+projection;
+strict ( 2 );
+
+define behavior for ZC_SHOPIFY_HDR_MAPPING alias ShopifyOrder
+{
+  use action createSalesOrder;
+  use association _Item;
+}
+
+define behavior for ZC_SHOPIFY_ITEM_MAPPING alias ShopifyOrderItem
+{
+  use association _Header;
+}
