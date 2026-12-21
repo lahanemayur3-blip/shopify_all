@@ -11,9 +11,12 @@ authorization master ( global )
   internal update;          // only the action (IN LOCAL MODE) can change status fields
   association _Item;
 
-  action ( features : instance ) createSalesOrder result [1] $self;
+//  action ( features : instance ) createSalesOrder result [1] $self;
 
-  field ( readonly ) ShopifyOrderId, Method, UpdatedDate, UpdatedTime;
+//  field ( readonly ) ShopifyOrderId, Method, UpdatedDate, UpdatedTime;
+  action ( features : instance ) processOrder result [1] $self;
+
+  field ( readonly ) ShopifyOrderId, Method, UpdatedDate, UpdatedTime, BaseSalesOrder;
 }
 
 define behavior for ZI_SHOPIFY_ITEM_MAPPING alias ShopifyOrderItem

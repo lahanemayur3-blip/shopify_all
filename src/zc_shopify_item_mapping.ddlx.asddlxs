@@ -1,20 +1,54 @@
+/* ===== ZC_SHOPIFY_ITEM_MAPPING (DDLX) ===== */
 @Metadata.layer: #CUSTOMER
 @UI.headerInfo: { typeName: 'Line Item', typeNamePlural: 'Line Items', title: { value: 'LineItemId' } }
 annotate entity ZC_SHOPIFY_ITEM_MAPPING with
 {
   @UI.facet: [{ id: 'Item', purpose: #STANDARD, type: #IDENTIFICATION_REFERENCE, label: 'Line Item', position: 10 }]
+
   @UI.hidden: true
   Uuid;
+
+  @EndUserText.label: 'Line Item ID'
   @UI: { lineItem: [{ position: 10 }], identification: [{ position: 10 }] }
   LineItemId;
+
+  @EndUserText.label: 'SKU'
   @UI: { lineItem: [{ position: 20 }], identification: [{ position: 20 }] }
   Sku;
+
+  @EndUserText.label: 'SAP Material'
   @UI: { lineItem: [{ position: 30 }], identification: [{ position: 30 }] }
   Product;
+
+  @EndUserText.label: 'Quantity'
   @UI: { lineItem: [{ position: 40 }], identification: [{ position: 40 }] }
   LineItemQuantity;
+
+  @EndUserText.label: 'Fulfillable Qty'
+  LineItemFulfillableQty;
+
+  @EndUserText.label: 'Shopify Location'
   @UI: { lineItem: [{ position: 50 }], identification: [{ position: 50 }] }
   LocationId;
+
+  @EndUserText.label: 'Plant'
   @UI: { lineItem: [{ position: 60 }], identification: [{ position: 60 }] }
   Plant;
+
+  @EndUserText.label: 'Selling Price (ZSEL)'
+  @UI: { lineItem: [{ position: 70 }], identification: [{ position: 70 }] }
+  CurrentTotalPrice;
+
+  @EndUserText.label: 'Discount (ZDIS)'
+  @UI: { lineItem: [{ position: 80 }], identification: [{ position: 80 }] }
+  CurrentTotalDiscounts;
+
+  @EndUserText.label: 'Product ID'
+  ProductId;
+
+  @EndUserText.label: 'Shopify Order ID'
+  ShopifyOrderId;
+
+  @EndUserText.label: 'Action'
+  Method;
 }

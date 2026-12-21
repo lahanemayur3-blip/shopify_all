@@ -1,0 +1,36 @@
+{
+  "formatVersion": "2",
+  "header": {
+    "description": "ldi shopify integration",
+    "originalLanguage": "en",
+    "abapLanguageVersion": "cloudDevelopment"
+  },
+  "generalInformation": {
+    "appType": "ui5",
+    "catalogId": "SAP_TC_ALV5_DEFAULT",
+    "targetMappingTitle": "shopify integration"
+  },
+  "ui5AppDetails": {
+    "appId": "shopifyintegration"
+  },
+  "navigation": {
+    "targetMappingId": "ZLDI_SHOPIFY_INTEGRATION_TM",
+    "semanticObject": "zshopify_integration",
+    "action": "manage",
+    "desktop": true,
+    "tablet": true,
+    "phone": true
+  },
+  "tiles": [
+    {
+      "id": "ZLDI_SHOPIFY_INTEGRATION_2_AL",
+      "tileType": "static",
+      "isDefault": true,
+      "standard": {
+        "reuseTextFromApp": true,
+        "title": "",
+        "icon": "sap-icon://create"
+      }
+    }
+  ]
+}

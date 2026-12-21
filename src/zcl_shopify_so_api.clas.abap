@@ -27,6 +27,19 @@ CLASS-METHODS convert_timestamp
                 it_items       TYPE tt_items
       RETURNING VALUE(rv_json) TYPE string.
 
+    TYPES: BEGIN OF ty_addr,
+             street_name    TYPE c LENGTH 60,
+             street_suffix2 TYPE c LENGTH 40,
+             street_suffix3 TYPE c LENGTH 40,
+             street_suffix4 TYPE c LENGTH 40,
+             street_suffix5 TYPE c LENGTH 40,
+             overflow       TYPE string,      " anything that still didn't fit
+           END OF ty_addr.
+ TYPES ty_limits TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    CLASS-METHODS split
+      IMPORTING iv_address     TYPE CHAR255
+                iv_city        TYPE string OPTIONAL
+      RETURNING VALUE(rs_addr) TYPE ty_addr.
   PRIVATE SECTION.
     CONSTANTS:
       gc_service_root  TYPE string VALUE `/sap/opu/odata/sap/API_SALES_ORDER_SRV/`,
@@ -54,6 +67,8 @@ CLASS-METHODS convert_timestamp
                 iv_street      TYPE clike
                 iv_street2      TYPE clike
                 iv_street3      TYPE clike
+                iv_street4      TYPE clike
+                iv_street5      TYPE clike
                 iv_city        TYPE clike
                 iv_zip         TYPE clike
                 iv_region      TYPE clike
@@ -135,13 +150,23 @@ CLASS zcl_shopify_so_api IMPLEMENTATION.
                  |"to_PricingElement":[{ lv_conds }]\}|.
     ENDLOOP.
 
-    split is_order-CustDefAddress1 at ',' into data(lv_str1) data(lv_str2) data(lv_str3).
+*    split is_order-CustDefAddress1 at ',' into data(lv_str1) data(lv_str2) data(lv_str3).
+
+      ME->split(
+    EXPORTING
+      iv_address = is_order-CustDefAddress1
+*      iv_city    =
+    RECEIVING
+      rs_addr    = DATA(LV_ADDRESS)
+  ).
 
     " ---- One-time customer partners with document addresses ------------------------------
     DATA(lv_addr_soldto) = address( iv_name    = is_order-CustDefName
-                                    iv_street  = lv_str1 "is_order-CustDefAddress1
-                                    iv_street2  = lv_str2 "is_order-CustDefAddress1
-                                    iv_street3  = lv_str3  "is_order-CustDefAddress1
+                                    iv_street  = LV_ADDRESS-street_name "is_order-CustDefAddress1
+                                    iv_street2  = LV_ADDRESS-street_suffix2 "is_order-CustDefAddress1
+                                    iv_street3  = LV_ADDRESS-street_suffix3  "is_order-CustDefAddress1
+                                    iv_street4  = LV_ADDRESS-street_suffix4  "is_order-CustDefAddress1
+                                    iv_street5  = LV_ADDRESS-street_suffix5  "is_order-CustDefAddress1
                                     iv_city    = is_order-CustDefCity
                                     iv_zip     = is_order-CustDefZip
                                     iv_region  = is_order-CustDefProvinceCode
@@ -150,13 +175,20 @@ CLASS zcl_shopify_so_api IMPLEMENTATION.
                                                               THEN is_order-CustDefPhone
                                                               ELSE is_order-CustomerPhone )
                                     iv_email   = is_order-CustomerEmail ).
-    clear:lv_str1,lv_str2,lv_str3.
-    split is_order-CustDefAddress1 at ',' into lv_str1 lv_str2 lv_str3.
-
+    CLEAR LV_ADDRESS.
+      ME->split(
+    EXPORTING
+      iv_address = is_order-CustDefAddress1
+*      iv_city    =
+    RECEIVING
+      rs_addr    = LV_ADDRESS
+  ).
     DATA(lv_addr_billto) = address( iv_name    = is_order-BillingName
-                                    iv_street  = lv_str1 "is_order-CustDefAddress1
-                                    iv_street2  = lv_str2 "is_order-CustDefAddress1
-                                    iv_street3  = lv_str3  "is_order-CustDefAddress1
+                                    iv_street  = LV_ADDRESS-street_name "is_order-CustDefAddress1
+                                    iv_street2  = LV_ADDRESS-street_suffix2 "is_order-CustDefAddress1
+                                    iv_street3  = LV_ADDRESS-street_suffix3  "is_order-CustDefAddress1
+                                    iv_street4  = LV_ADDRESS-street_suffix4  "is_order-CustDefAddress1
+                                    iv_street5  = LV_ADDRESS-street_suffix5  "is_order-CustDefAddress1
 *                                    iv_street  = is_order-BillingAddress1
                                     iv_city    = is_order-BillingCity
                                     iv_zip     = is_order-BillingZip
@@ -197,7 +229,7 @@ convert_timestamp( EXPORTING iv_text = LV_DATE_STR
       |"to_PricingElement":[{ lv_hdr_conds }],| &&
       |"to_Item":[{ lv_items }]\}|.
 
-          clear:lv_str1,lv_str2,lv_str3.
+          clear:LV_ADDRESS.
   ENDMETHOD.
 
 
@@ -210,8 +242,10 @@ convert_timestamp( EXPORTING iv_text = LV_DATE_STR
     ENDIF.
     rv_json = |\{"OrganizationName1":{ js( lv_name ) },| &&
               |"StreetName":{ js( iv_street ) },| &&
-              |"StreetSuffixName1":{ js( iv_street ) },| &&
-              |"StreetSuffixName2":{ js( iv_street ) },| &&
+              |"StreetPrefixName1":{ js( iv_street2 ) },| &&
+              |"StreetPrefixName2":{ js( iv_street3 ) },| &&
+              |"StreetSuffixName1":{ js( iv_street4 ) },| &&
+              |"StreetSuffixName2":{ js( iv_street5 ) },| &&
               |"CityName":{ js( iv_city ) },| &&
               |"PostalCode":{ js( iv_zip ) },| &&
               |"Region":{ js( iv_region ) },| &&
@@ -249,5 +283,51 @@ METHOD convert_timestamp.
   " Combine into a timestamp (value treated as UTC)
 *  ev_timestamp = CONV timestampl( ev_date && ev_time ).
 ENDMETHOD.
+METHOD split.
+    DATA lt_lines TYPE string_table.
+    DATA(lv_text) = condense( iv_address ).
 
+    " Remove trailing city if it is already sent in CityName
+    IF iv_city IS NOT INITIAL.
+      lv_text = replace( val   = lv_text
+                         regex = |[ ,]*{ escape( val = condense( iv_city ) format = cl_abap_format=>e_regex ) }\\s*$|
+                         with  = ``
+                         case  = abap_false ).
+    ENDIF.
+
+    DATA(lt_limits) = VALUE ty_limits( ( 20 ) ( 20 ) ( 20 ) ( 20 ) ( 20 ) ).
+
+    LOOP AT lt_limits INTO DATA(lv_max).
+      lv_text = condense( replace( val = lv_text regex = `^[ ,]+` with = `` ) ).
+      IF lv_text IS INITIAL.
+        EXIT.
+      ENDIF.
+
+      DATA lv_line TYPE string.
+      IF strlen( lv_text ) <= lv_max.
+        lv_line = lv_text.
+        CLEAR lv_text.
+      ELSE.
+        DATA(lv_head) = substring( val = lv_text len = lv_max + 1 ).
+        DATA(lv_cut)  = find( val = lv_head sub = `,` occ = -1 ).   " last comma
+        IF lv_cut < lv_max / 2.                                     " too early -> use last space
+          lv_cut = find( val = lv_head sub = ` ` occ = -1 ).
+        ENDIF.
+        IF lv_cut <= 0.                                             " one long word -> hard cut
+          lv_cut = lv_max.
+        ENDIF.
+        lv_line = substring( val = lv_text len = lv_cut ).
+        lv_text = substring( val = lv_text off = lv_cut ).
+      ENDIF.
+
+      APPEND condense( replace( val = lv_line regex = `[ ,]+$` with = `` ) ) TO lt_lines.
+    ENDLOOP.
+
+    rs_addr-street_name    = VALUE #( lt_lines[ 1 ] OPTIONAL ).
+    rs_addr-street_suffix2 = VALUE #( lt_lines[ 2 ] OPTIONAL ).
+    rs_addr-street_suffix3 = VALUE #( lt_lines[ 3 ] OPTIONAL ).
+    rs_addr-street_suffix4 = VALUE #( lt_lines[ 4 ] OPTIONAL ).
+    rs_addr-street_suffix5 = VALUE #( lt_lines[ 5 ] OPTIONAL ).
+    rs_addr-overflow       = lv_text.
+  ENDMETHOD.
 ENDCLASS.

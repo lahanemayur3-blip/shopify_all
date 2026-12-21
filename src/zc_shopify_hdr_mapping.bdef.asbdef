@@ -3,7 +3,7 @@ strict ( 2 );
 
 define behavior for ZC_SHOPIFY_HDR_MAPPING alias ShopifyOrder
 {
-  use action createSalesOrder;
+  use action processOrder;
   use association _Item;
 }
 
