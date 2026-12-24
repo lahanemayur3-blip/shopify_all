@@ -1,5 +1,6 @@
-// Records are written by the inbound interface. This BO only reads them and, through the
-// action, writes sales_order / so_status / so_message back to zshopify_order (all lines of the order).
+// Records come from the inbound interface. External callers (Fiori / BTP over OData) may now
+// PATCH the contact & address fields of a header; processOrder writes the status fields.
+// All changes are written to ALL lines of that order message in zshopify_order by the saver.
 managed implementation in class zbp_i_shopify_hdr_mapping unique;
 strict ( 2 );
 
@@ -8,12 +9,33 @@ with unmanaged save
 lock master unmanaged
 authorization master ( global )
 {
-  internal update;          // only the action (IN LOCAL MODE) can change status fields
-  association _Item;
+  // Editable from outside; disabled per instance once a sales order exists (see get_instance_features)
+  update ( features : instance );
+  // POST .../ShopifyOrder(keys)/_Item adds a line; disabled once a sales order exists
+  association _Item { create ( features : instance ); }
 
-  action ( features : instance ) createSalesOrder result [1] $self;
+  action ( features : instance ) processOrder result [1] $self;
 
+static action deleteOrder parameter ZA_SHOPIFY_DELETE_ORDER;
+
+static action editOrder deep parameter ZA_SHOPIFY_EDIT_ORDER;
+
+  static action cancelOrder parameter ZA_SHOPIFY_CANCEL_ORDER;
+  // Keys
   field ( readonly ) ShopifyOrderId, Method, UpdatedDate, UpdatedTime;
+
+  // Set only by processOrder (IN LOCAL MODE ignores readonly)
+  field ( readonly ) SalesOrder, SoStatus, SoMessage, BaseSalesOrder;
+
+  // Derived from mapping tables, not stored in zshopify_order
+  field ( readonly ) SalesOrganization, DistributionChannel, Division, SoldToParty, SalesOrderType;
+
+  // Shopify values that also drive pricing / timing: keep as received
+  field ( readonly ) CreatedAt, CancelReason, CancelledAt, ConfirmationNumber, OrderNumber,
+                     CurrentTotalPrice, CurrentSubtotalPrice, CurrentTotalDiscounts, CurrentTotalTax,
+                     TotalLineItemsPrice, TotalShippingAmount, TaxLineTitle;
+
+  // Editable: Billing*, Shipping*, CustDef*, CustomerEmail, CustomerPhone, Tags, FinalStatus
 }
 
 define behavior for ZI_SHOPIFY_ITEM_MAPPING alias ShopifyOrderItem
@@ -21,7 +43,16 @@ with unmanaged save
 lock dependent by _Header
 authorization dependent by _Header
 {
+  // PATCH (quantity / price) and DELETE of a line; disabled once the order has a sales order
+  update ( features : instance );
+  delete ( features : instance );
   association _Header;
 
-  field ( readonly ) Uuid, ShopifyOrderId, Method, UpdatedDate, UpdatedTime;
+  field ( numbering : managed, readonly ) Uuid;
+  // Parent keys are filled from the header on create-by-association
+  field ( readonly ) ShopifyOrderId, Method, UpdatedDate, UpdatedTime, LineItemId, Product, Plant;
+  field ( mandatory : create ) Sku, LineItemQuantity;
+  field ( readonly : update ) Sku, ProductId, LocationId;
+
+  validation checkLine on save { create; field LineItemQuantity, Sku; }
 }

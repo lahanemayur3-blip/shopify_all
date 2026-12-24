@@ -3,11 +3,20 @@ strict ( 2 );
 
 define behavior for ZC_SHOPIFY_HDR_MAPPING alias ShopifyOrder
 {
-  use action createSalesOrder;
-  use association _Item;
+  use update;
+  use action processOrder;
+
+  use action deleteOrder;
+
+  use action editOrder;
+  use action cancelOrder;
+  use association _Item { create; }
 }
 
 define behavior for ZC_SHOPIFY_ITEM_MAPPING alias ShopifyOrderItem
 {
+  use update;
+  use delete;
+
   use association _Header;
 }

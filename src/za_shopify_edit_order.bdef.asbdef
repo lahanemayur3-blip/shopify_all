@@ -1,0 +1,11 @@
+abstract;
+strict ( 2 );
+with hierarchy;
+define behavior for ZA_SHOPIFY_EDIT_ORDER alias EditOrderParam
+{
+
+association _Items;
+}
+define behavior for ZA_SHOPIFY_EDIT_ITEM alias EditItemParam
+{
+}

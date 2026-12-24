@@ -229,7 +229,7 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
   METHOD checkMandatory.
     READ ENTITIES OF zi_shopify_order IN LOCAL MODE
       ENTITY ShopifyOrder
-        FIELDS ( ShopifyOrderId Sku LineItemQuantity )
+        FIELDS ( ShopifyOrderId Sku LineItemQuantity Method )
         WITH CORRESPONDING #( keys )
       RESULT DATA(orders).
 
@@ -244,7 +244,8 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
           TO reported-shopifyorder.
       ENDIF.
 
-      IF o-Sku IS INITIAL.
+      " SKU is not required for EditOrder messages
+      IF o-Method <> 'EditOrder' AND o-Sku IS INITIAL.
         APPEND VALUE #( %tky = o-%tky ) TO failed-shopifyorder.
         APPEND VALUE #( %tky = o-%tky
                         %msg = new_message_with_text(
@@ -254,12 +255,13 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
           TO reported-shopifyorder.
       ENDIF.
 
-      IF o-LineItemQuantity <= 0.
+      " CreateOrder: quantity > 0, all other methods: quantity >= 0
+      IF ( o-Method = 'CreateOrder' AND o-LineItemQuantity <= 0 ) OR o-LineItemQuantity < 0.
         APPEND VALUE #( %tky = o-%tky ) TO failed-shopifyorder.
         APPEND VALUE #( %tky = o-%tky
                         %msg = new_message_with_text(
                                  severity = if_abap_behv_message=>severity-error
-                                 text     = `Quantity must be greater than zero` )
+                                 text     = `Quantity must be > 0 for CreateOrder and >= 0 otherwise` )
                         %element-LineItemQuantity = if_abap_behv=>mk-on )
           TO reported-shopifyorder.
       ENDIF.
@@ -269,18 +271,22 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
   METHOD checkDuplicate.
     READ ENTITIES OF zi_shopify_order IN LOCAL MODE
       ENTITY ShopifyOrder
-        FIELDS ( ShopifyOrderId LineItemId )
+        FIELDS ( ShopifyOrderId LineItemId Method UpdatedDate UpdatedTime )
         WITH CORRESPONDING #( keys )
       RESULT DATA(orders).
 
     LOOP AT orders INTO DATA(o).
       CHECK o-ShopifyOrderId IS NOT INITIAL.
 
-      " 1) duplicate already stored in the database
+      " 1) duplicate already stored in the database:
+      "    same line of the same message (order, line item, method, updated date/time)
       SELECT SINGLE uuid
         FROM zshopify_order
         WHERE id           = @o-ShopifyOrderId
           AND line_item_id = @o-LineItemId
+          AND method       = @o-Method
+          AND updated_date = @o-UpdatedDate
+          AND updated_time = @o-UpdatedTime
           AND uuid         <> @o-Uuid
         INTO @DATA(lv_existing).
 
@@ -289,9 +295,9 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
       " 2) duplicate inside the same request (batch / changeset)
       IF lv_duplicate = abap_false.
         LOOP AT orders TRANSPORTING NO FIELDS
-             WHERE ShopifyOrderId = o-ShopifyOrderId
-               AND LineItemId     = o-LineItemId
-               AND Uuid           < o-Uuid.   " only the later one is flagged
+             WHERE ShopifyOrderId = o-ShopifyOrderId AND LineItemId  = o-LineItemId
+               AND Method         = o-Method         AND UpdatedDate = o-UpdatedDate
+               AND UpdatedTime    = o-UpdatedTime    AND Uuid        < o-Uuid.   " only the later one is flagged
           lv_duplicate = abap_true.
           EXIT.
         ENDLOOP.
@@ -302,7 +308,7 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
         APPEND VALUE #( %tky = o-%tky
                         %msg = new_message_with_text(
                                  severity = if_abap_behv_message=>severity-error
-                                 text     = |Order { o-ShopifyOrderId ALPHA = OUT } with line item { o-LineItemId ALPHA = OUT } already exists| )
+                                 text     = |Order { o-ShopifyOrderId ALPHA = OUT } with line item { o-LineItemId ALPHA = OUT } already exists for this { o-Method } message| )
                         %element-ShopifyOrderId = if_abap_behv=>mk-on
                         %element-LineItemId     = if_abap_behv=>mk-on )
           TO reported-shopifyorder.
@@ -370,3 +376,4 @@ ENDCLASS.
 *  ENDMETHOD.
 *
 *ENDCLASS.
+

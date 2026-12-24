@@ -24,6 +24,10 @@ define root view entity ZI_SHOPIFY_HDR_MAPPING
   // NOTE: your table holds 'CreateOrder'; this literal must match what zdb_ordtype_map.method contains
   association [0..1] to zdb_ordtype_map as _OrdType on  _OrdType.channel = 'SHOPIFY'
                                                     and _OrdType.method  = 'Create Order'
+                                                    
+    association [0..1] to ZI_SHOPIFY_SO_REF as _SoRef on _SoRef.ShopifyOrderId = shop.id 
+
+                                                  
 {
   key grp.ShopifyOrderId,
   key grp.Method,
@@ -78,5 +82,6 @@ define root view entity ZI_SHOPIFY_HDR_MAPPING
       _OrdType.sales_order_type as SalesOrderType,
 
       /* Associations */
-      _Item
+      _Item,
+      _SoRef.SalesOrder as BaseSalesOrder
 }

@@ -4,6 +4,8 @@
 define root view entity ZC_SHOPIFY_HDR_MAPPING
   provider contract transactional_query
   as projection on ZI_SHOPIFY_HDR_MAPPING
+  
+ 
 {
   key ShopifyOrderId,
   key Method,
@@ -54,6 +56,8 @@ define root view entity ZC_SHOPIFY_HDR_MAPPING
       Division,
       SoldToParty,
       SalesOrderType,
+      BaseSalesOrder,
       /* Associations */
       _Item : redirected to composition child ZC_SHOPIFY_ITEM_MAPPING
+
 }
