@@ -56,6 +56,7 @@ define root view entity ZC_SHOPIFY_HDR_MAPPING
       Division,
       SoldToParty,
       SalesOrderType,
+      ReturnOrderType,
       BaseSalesOrder,
       /* Associations */
       _Item : redirected to composition child ZC_SHOPIFY_ITEM_MAPPING

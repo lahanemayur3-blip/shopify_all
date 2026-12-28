@@ -8,6 +8,27 @@
 "   [FIX 3] comment only: COMMIT ENTITIES in short_close_sales_order is fine where this class
 "           is used now (bgPF uncontrolled operation, ADT console). Never call this class
 "           directly from a RAP action, determination or saver.
+"   [FIX 4] (24.12) cancel_one_invoice cancels with EML on I_BillingDocumentTP, action
+"           CreateCancellationDocument, instead of API_BILLING_DOCUMENT_SRV (no communication
+"           user / SAP_COM_0120 needed; the user running the job needs billing authorization).
+"           Instance action: the invoice is the key; parameter D_BillgDocCrteCanclnDocP has
+"           only BillingDocumentDate (= today) and ReversalReason (gc_reversal_reason).
+"   [FIX 5] (24.12) get_api_error also reads innererror/errordetails (the real SAP reason),
+"           detail messages first, without repeating the main text.
+"   [FIX 6] (24.12) on failure the failing step's message comes FIRST, so it survives the
+"           255 characters of so_message (earlier "ok" steps follow).
+"   [FIX 7] (24.12) after ReverseGoodsIssue the delete waits until the delivery shows goods
+"           movement status A (not yet issued): up to gc_gi_wait_tries x 2 seconds.
+"   [FIX 8] (24.12) the job runs as the user who sent the cancel (e.g. the API/CPI user).
+"           Without billing / delivery authorization, CDS access control HID the invoice, so
+"           the invoice step was skipped and SAP refused the goods issue reversal. Now:
+"           - all reads of SAP's billing / delivery / sales order views: WITH PRIVILEGED ACCESS
+"           - invoice cancel: MODIFY ENTITIES ... PRIVILEGED (I_BillingDocumentTP says
+"             "with privileged mode")
+"           - item rejection: MODIFY ENTITIES ... PRIVILEGED on I_SalesOrderTP  [CHECK]
+"           check_cancel_requested stays the gate before every change (privileged steps skip
+"           the user's own authorization). Failure messages start with [user].
+"   [FIX 5] (24.12) %cid added to the action call (dump BEHAVIOR_CONTRACT_VIOLATION, MISSING_CID).
 " =====================================================================================
 CLASS zcl_shopify_order_reversal DEFINITION
   PUBLIC FINAL CREATE PUBLIC.
@@ -21,6 +42,8 @@ CLASS zcl_shopify_order_reversal DEFINITION
 
     " [FIX 1] rejection reason for every cancel / short close. Change it ONLY here.
     CONSTANTS gc_rejection_reason TYPE i_salesorderitem-salesdocumentrjcnreason VALUE '70'.
+    " [FIX 4] reversal reason for the invoice cancellation. Empty until FI / SD gives a code.
+    CONSTANTS gc_reversal_reason TYPE stgrd VALUE ''.
 
     "! Cancels every active billing document of the sales order,
     "! then calls cancel_delivery (which then short closes the order)
@@ -48,8 +71,8 @@ CLASS zcl_shopify_order_reversal DEFINITION
 
     CONSTANTS:
       gc_method_cancel    TYPE zshopify_order-method VALUE 'CancelOrder',
-      gc_billing_api      TYPE string VALUE '/sap/opu/odata/sap/API_BILLING_DOCUMENT_SRV',
-      gc_delivery_api     TYPE string VALUE '/sap/opu/odata/sap/API_OUTBOUND_DELIVERY_SRV;v=2'.
+      gc_delivery_api     TYPE string VALUE '/sap/opu/odata/sap/API_OUTBOUND_DELIVERY_SRV;v=2',
+      gc_gi_wait_tries    TYPE i VALUE 5.          " [FIX 7] x 2 seconds
 
     METHODS cancel_one_invoice
       IMPORTING iv_billing_document TYPE i_billingdocument-billingdocument
@@ -101,8 +124,8 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
 
     " Follow-on billing documents that are active and not cancellations themselves
     SELECT DISTINCT item~BillingDocument
-      FROM I_BillingDocumentItem AS item
-      INNER JOIN I_BillingDocument AS head
+      FROM I_BillingDocumentItem WITH PRIVILEGED ACCESS AS item          " [FIX 8]
+      INNER JOIN I_BillingDocument WITH PRIVILEGED ACCESS AS head
         ON head~BillingDocument = item~BillingDocument
       WHERE item~SalesDocument              = @lv_order
         AND head~BillingDocumentIsCancelled = ''
@@ -115,21 +138,33 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
 
     LOOP AT lt_invoices INTO DATA(lv_invoice).
       DATA(ls_one) = cancel_one_invoice( lv_invoice ).
-      APPEND ls_one-message TO lt_messages.
       IF ls_one-success = abap_false.
+        " [FIX 6] failing step first
+        INSERT ls_one-message INTO lt_messages INDEX 1.
         " Stop: deliveries cannot be removed while an invoice is active
         rs_result = VALUE #( success = abap_false
-                             message = concat_lines_of( table = lt_messages sep = ` ` ) ).
+                             message = |[{ cl_abap_context_info=>get_user_technical_name( ) }] | &&
+                                       concat_lines_of( table = lt_messages sep = ` ` ) ).   " [FIX 8]
         RETURN.
       ENDIF.
+      APPEND ls_one-message TO lt_messages.
     ENDLOOP.
 
     " Next step: deliveries (which then short closes the sales order)
     DATA(ls_next) = cancel_delivery( iv_sales_order ).
-    APPEND ls_next-message TO lt_messages.
+    " [FIX 6] a failure of the next step goes first
+    IF ls_next-success = abap_true.
+      APPEND ls_next-message TO lt_messages.
+    ELSE.
+      INSERT ls_next-message INTO lt_messages INDEX 1.
+    ENDIF.
 
     rs_result = VALUE #( success = ls_next-success
                          message = concat_lines_of( table = lt_messages sep = ` ` ) ).
+    " [FIX 8] who ran the job, in front so it survives the 255 characters
+    IF rs_result-success = abap_false.
+      rs_result-message = |[{ cl_abap_context_info=>get_user_technical_name( ) }] { rs_result-message }|.
+    ENDIF.
   ENDMETHOD.
 
 
@@ -144,6 +179,7 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
     " Follow-on deliveries that still exist
     SELECT DISTINCT DeliveryDocument
       FROM I_DeliveryDocumentItem
+      WITH PRIVILEGED ACCESS              " [FIX 8]
       WHERE ReferenceSDDocument         = @lv_order
         AND ReferenceSDDocumentCategory = 'C'
       INTO TABLE @lt_deliveries.
@@ -154,18 +190,25 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
 
     LOOP AT lt_deliveries INTO DATA(lv_delivery).
       DATA(ls_one) = cancel_one_delivery( lv_delivery ).
-      APPEND ls_one-message TO lt_messages.
       IF ls_one-success = abap_false.
+        " [FIX 6] failing step first
+        INSERT ls_one-message INTO lt_messages INDEX 1.
         " Stop: the sales order cannot be closed while a delivery exists
         rs_result = VALUE #( success = abap_false
                              message = concat_lines_of( table = lt_messages sep = ` ` ) ).
         RETURN.
       ENDIF.
+      APPEND ls_one-message TO lt_messages.
     ENDLOOP.
 
     " Next step: short close the sales order
     DATA(ls_next) = short_close_sales_order( iv_sales_order ).
-    APPEND ls_next-message TO lt_messages.
+    " [FIX 6] a failure of the next step goes first
+    IF ls_next-success = abap_true.
+      APPEND ls_next-message TO lt_messages.
+    ELSE.
+      INSERT ls_next-message INTO lt_messages INDEX 1.
+    ENDIF.
 
     rs_result = VALUE #( success = ls_next-success
                          message = concat_lines_of( table = lt_messages sep = ` ` ) ).
@@ -177,12 +220,10 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
 
     DATA(lv_invoice) = iv_billing_document.
     lv_invoice = |{ lv_invoice ALPHA = IN }|.
-    DATA(lv_ext) = |{ lv_invoice ALPHA = OUT }|.
-    " OData key keeps the padding, spaces URL-encoded
-    DATA(lv_key) = replace( val = lv_ext sub = ` ` with = `%20` occ = 0 ).
-    lv_ext = condense( lv_ext ).
+    DATA(lv_ext) = condense( |{ lv_invoice ALPHA = OUT }| ).
 
     SELECT SINGLE FROM I_BillingDocument
+      WITH PRIVILEGED ACCESS              " [FIX 8]
       FIELDS BillingDocumentIsCancelled, CancelledBillingDocument
       WHERE BillingDocument = @lv_invoice
       INTO @DATA(ls_invoice).
@@ -199,6 +240,7 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
     " Staging check on every sales order in the invoice
     SELECT DISTINCT SalesDocument
       FROM I_BillingDocumentItem
+      WITH PRIVILEGED ACCESS              " [FIX 8]
       WHERE BillingDocument = @lv_invoice
         AND SalesDocument  <> ''
       INTO TABLE @lt_orders.
@@ -215,18 +257,48 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    lv_error = call_api(
-      iv_method      = if_web_http_client=>post
-      iv_read_path   = |{ gc_billing_api }/A_BillingDocument('{ lv_key }')| &&
-                       |?$select=BillingDocument,LastChangeDateTime|
-      iv_action_path = |{ gc_billing_api }/Cancel?BillingDocument='{ lv_key }'| ).
-    IF lv_error IS NOT INITIAL.
-      rs_result-message = |Invoice { lv_ext } not cancelled: { lv_error }|.
+    " [FIX 4] Cancel with EML (runs in the bgPF job -> COMMIT ENTITIES allowed here)
+    lv_error = ``.
+
+    " ---- Action call ------------------------------------------------------------------------
+    " Instance action on the invoice; cancellation date = today, reason = gc_reversal_reason
+    MODIFY ENTITIES OF i_billingdocumenttp PRIVILEGED        " [FIX 8]
+      ENTITY BillingDocument
+        EXECUTE CreateCancellationDocument
+        FROM VALUE #( ( %cid                 = 'CANCEL_INVOICE'   " [FIX 5] mandatory: action creates a new document
+                        %key-BillingDocument = lv_invoice
+                        %param = VALUE #( BillingDocumentDate = cl_abap_context_info=>get_system_date( )
+                                          ReversalReason      = gc_reversal_reason ) ) )
+      FAILED   DATA(ls_failed)
+      REPORTED DATA(ls_reported).
+
+    LOOP AT ls_reported-billingdocument INTO DATA(ls_rep) WHERE %msg IS BOUND.
+      lv_error = |{ lv_error } { ls_rep-%msg->if_message~get_text( ) }|.
+    ENDLOOP.
+    IF ls_failed IS NOT INITIAL.
+      ROLLBACK ENTITIES.
+      rs_result-message = |Invoice { lv_ext } not cancelled:{ COND string( WHEN lv_error IS INITIAL THEN ` action failed` ELSE lv_error ) }|.
       RETURN.
     ENDIF.
 
-    " Do not rely on the HTTP status alone
+    " ---- Save -------------------------------------------------------------------------------
+    COMMIT ENTITIES
+      RESPONSE OF i_billingdocumenttp
+      FAILED   DATA(ls_commit_failed)
+      REPORTED DATA(ls_commit_reported).
+    DATA(lv_commit_rc) = sy-subrc.
+    LOOP AT ls_commit_reported-billingdocument INTO DATA(ls_crep) WHERE %msg IS BOUND.
+      lv_error = |{ lv_error } { ls_crep-%msg->if_message~get_text( ) }|.
+    ENDLOOP.
+    IF lv_commit_rc <> 0 OR ls_commit_failed IS NOT INITIAL.
+      ROLLBACK ENTITIES.
+      rs_result-message = |Invoice { lv_ext } not cancelled, save failed:{ COND string( WHEN lv_error IS INITIAL THEN ` no message from SAP` ELSE lv_error ) }|.
+      RETURN.
+    ENDIF.
+
+    " Do not rely on the action result alone
     SELECT SINGLE FROM I_BillingDocument
+      WITH PRIVILEGED ACCESS              " [FIX 8]
       FIELDS BillingDocumentIsCancelled
       WHERE BillingDocument = @lv_invoice
       INTO @DATA(lv_cancelled).
@@ -235,7 +307,7 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
       rs_result = VALUE #( success = abap_true
                            message = |Invoice { lv_ext } cancelled successfully.| ).
     ELSE.
-      rs_result-message = |Cancellation of invoice { lv_ext } was sent but is not confirmed. Check the invoice.|.
+      rs_result-message = |Cancellation of invoice { lv_ext } was saved but is not confirmed. Check the invoice.{ lv_error }|.
     ENDIF.
   ENDMETHOD.
 
@@ -251,6 +323,7 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
     lv_ext = condense( lv_ext ).
 
     SELECT SINGLE FROM I_DeliveryDocument
+      WITH PRIVILEGED ACCESS              " [FIX 8]
       FIELDS OverallGoodsMovementStatus
       WHERE DeliveryDocument = @lv_delivery
       INTO @DATA(lv_gi_status).
@@ -261,6 +334,7 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
 
     SELECT DISTINCT ReferenceSDDocument
       FROM I_DeliveryDocumentItem
+      WITH PRIVILEGED ACCESS              " [FIX 8]
       WHERE DeliveryDocument            = @lv_delivery
         AND ReferenceSDDocumentCategory = 'C'
       INTO TABLE @lt_orders.
@@ -272,8 +346,8 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
     ENDIF.
 
     " An active invoice must be cancelled first
-    SELECT SINGLE FROM I_BillingDocumentItem AS item
-      INNER JOIN I_BillingDocument AS head
+    SELECT SINGLE FROM I_BillingDocumentItem WITH PRIVILEGED ACCESS AS item          " [FIX 8]
+      INNER JOIN I_BillingDocument WITH PRIVILEGED ACCESS AS head
         ON head~BillingDocument = item~BillingDocument
       FIELDS head~BillingDocument
       WHERE item~ReferenceSDDocument        = @lv_delivery
@@ -300,6 +374,25 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
         rs_result-message = |Delivery { lv_ext } not cancelled, goods issue reversal failed: { lv_error }|.
         RETURN.
       ENDIF.
+
+      " [FIX 7] Wait until the reversal is visible (status A = not yet issued) before deleting
+      DATA(lv_try) = 0.
+      DO.
+        SELECT SINGLE FROM I_DeliveryDocument
+          WITH PRIVILEGED ACCESS              " [FIX 8]
+          FIELDS OverallGoodsMovementStatus
+          WHERE DeliveryDocument = @lv_delivery
+          INTO @lv_gi_status.
+        IF lv_gi_status = 'A' OR lv_gi_status IS INITIAL.
+          EXIT.
+        ENDIF.
+        lv_try = lv_try + 1.
+        IF lv_try > gc_gi_wait_tries.
+          rs_result-message = |Delivery { lv_ext } not deleted: goods issue reversal sent, but the delivery still shows goods movement status { lv_gi_status } after { gc_gi_wait_tries * 2 } s. Run the cancel again.|.
+          RETURN.
+        ENDIF.
+        WAIT UP TO 2 SECONDS.
+      ENDDO.
     ENDIF.
 
     " Step 2: delete the delivery
@@ -324,6 +417,7 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
     DATA(lv_ext) = condense( |{ lv_order ALPHA = OUT }| ).
 
     SELECT FROM I_SalesOrderItem
+      WITH PRIVILEGED ACCESS              " [FIX 8]
       FIELDS SalesOrder, SalesOrderItem, SalesDocumentRjcnReason
       WHERE SalesOrder = @lv_order
       INTO TABLE @DATA(lt_items).
@@ -347,6 +441,7 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
 
     " Deliveries must be cancelled first
     SELECT SINGLE FROM I_DeliveryDocumentItem
+      WITH PRIVILEGED ACCESS              " [FIX 8]
       FIELDS DeliveryDocument
       WHERE ReferenceSDDocument         = @lv_order
         AND ReferenceSDDocumentCategory = 'C'
@@ -356,7 +451,10 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    MODIFY ENTITIES OF I_SalesOrderTP
+    " [FIX 8][CHECK] PRIVILEGED needs "with privileged mode" in the I_SalesOrderTP interface BDEF.
+    " If activation says it is not allowed, delete the word PRIVILEGED (the job user then
+    " needs sales order change authorization).
+    MODIFY ENTITIES OF I_SalesOrderTP PRIVILEGED
       ENTITY SalesOrderItem
         UPDATE FIELDS ( SalesDocumentRjcnReason )
         WITH VALUE #( FOR ls_item IN lt_items
@@ -431,7 +529,7 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
         DATA(lo_client) = cl_web_http_client_manager=>create_by_http_destination(
           cl_http_destination_provider=>create_by_comm_arrangement(
             comm_scenario = 'ZSD_REVERSAL_OUT'
-            service_id    = 'ZCANCEL_SO_REST' ) ).
+            service_id    = 'ZSD_REVERSAL_REST' ) ).
         lo_client->accept_cookies( abap_true ).
 
         " 1. Read the document: CSRF token + ETag
@@ -472,20 +570,55 @@ CLASS zcl_shopify_order_reversal IMPLEMENTATION.
 
 
   METHOD get_api_error.
+    " [FIX 5] OData V2 error body:
+    "   { "error": { "code": "...", "message": { "lang": "en", "value": "<main text>" },
+    "               "innererror": { ..., "errordetails": [ { "code": "VL/123",
+    "                                                        "message": "<detail>",
+    "                                                        "severity": "error" }, ... ] } } }
+    " Result: detail messages first (the real reason), then the main text if it is different.
+    TYPES: BEGIN OF ty_detail,
+             code     TYPE string,
+             message  TYPE string,
+             severity TYPE string,
+           END OF ty_detail.
     DATA: BEGIN OF ls_body,
             BEGIN OF error,
+              code TYPE string,
               BEGIN OF message,
                 value TYPE string,
               END OF message,
+              BEGIN OF innererror,
+                errordetails TYPE STANDARD TABLE OF ty_detail WITH EMPTY KEY,
+              END OF innererror,
             END OF error,
           END OF ls_body.
+    DATA lt_texts TYPE string_table.
 
     DATA(ls_status) = io_response->get_status( ).
     /ui2/cl_json=>deserialize( EXPORTING json = io_response->get_text( )
                                CHANGING  data = ls_body ).
 
-    rv_error = COND #( WHEN ls_body-error-message-value IS NOT INITIAL
-                       THEN ls_body-error-message-value
+    " Details: errors first, then the rest; no duplicates, not the main text again
+    LOOP AT ls_body-error-innererror-errordetails INTO DATA(ls_det)
+         WHERE severity = `error` OR severity = `abort`.
+      IF ls_det-message IS NOT INITIAL AND ls_det-message <> ls_body-error-message-value
+         AND NOT line_exists( lt_texts[ table_line = ls_det-message ] ).
+        APPEND ls_det-message TO lt_texts.
+      ENDIF.
+    ENDLOOP.
+    LOOP AT ls_body-error-innererror-errordetails INTO ls_det
+         WHERE severity <> `error` AND severity <> `abort`.
+      IF ls_det-message IS NOT INITIAL AND ls_det-message <> ls_body-error-message-value
+         AND NOT line_exists( lt_texts[ table_line = ls_det-message ] ).
+        APPEND ls_det-message TO lt_texts.
+      ENDIF.
+    ENDLOOP.
+    IF ls_body-error-message-value IS NOT INITIAL.
+      APPEND ls_body-error-message-value TO lt_texts.
+    ENDIF.
+
+    rv_error = COND #( WHEN lt_texts IS NOT INITIAL
+                       THEN concat_lines_of( table = lt_texts sep = ` / ` )
                        ELSE |HTTP { ls_status-code } { ls_status-reason }| ).
   ENDMETHOD.
 

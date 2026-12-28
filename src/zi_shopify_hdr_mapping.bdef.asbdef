@@ -28,7 +28,7 @@ static action editOrder deep parameter ZA_SHOPIFY_EDIT_ORDER;
   field ( readonly ) SalesOrder, SoStatus, SoMessage, BaseSalesOrder;
 
   // Derived from mapping tables, not stored in zshopify_order
-  field ( readonly ) SalesOrganization, DistributionChannel, Division, SoldToParty, SalesOrderType;
+  field ( readonly ) SalesOrganization, DistributionChannel, Division, SoldToParty, SalesOrderType, ReturnOrderType;
 
   // Shopify values that also drive pricing / timing: keep as received
   field ( readonly ) CreatedAt, CancelReason, CancelledAt, ConfirmationNumber, OrderNumber,

@@ -64,6 +64,12 @@ CLASS lcl_edit_buffer DEFINITION FINAL.
     " Changed + new rows of a CreateOrder message prepared by editOrder; written by the saver
     CLASS-DATA gt_rows TYPE STANDARD TABLE OF zshopify_order WITH EMPTY KEY.
 ENDCLASS.
+
+CLASS lcl_return_buffer DEFINITION FINAL.
+  PUBLIC SECTION.
+    " [RETURN] customer returns the saver hands to the background (bgPF, ZCL_SHOPIFY_RETURN_BGOP)
+    CLASS-DATA gt_jobs TYPE STANDARD TABLE OF zcl_shopify_return_bgop=>ty_job WITH EMPTY KEY.
+ENDCLASS.
 CLASS lhc_shopifyorder DEFINITION INHERITING FROM cl_abap_behavior_handler.
   PRIVATE SECTION.
     CONSTANTS:
@@ -73,6 +79,7 @@ CLASS lhc_shopifyorder DEFINITION INHERITING FROM cl_abap_behavior_handler.
         edit   TYPE c LENGTH 15 VALUE 'EditOrder',
         cancel TYPE c LENGTH 15 VALUE 'CancelOrder',   " rejects the SO items (cancel_so)
         delete TYPE c LENGTH 15 VALUE 'DeleteOrder',
+        return TYPE c LENGTH 15 VALUE 'ReturnOrder',   " [RETURN] refund -> customer return
       END OF c_method,
       BEGIN OF c_status,
         success TYPE c LENGTH 1 VALUE 'S',
@@ -124,6 +131,8 @@ CLASS lhc_shopifyorder DEFINITION INHERITING FROM cl_abap_behavior_handler.
     METHODS process_update IMPORTING order    TYPE ty_order
                            RETURNING VALUE(r) TYPE ty_outcome.
     METHODS process_cancel IMPORTING order    TYPE ty_order
+                           RETURNING VALUE(r) TYPE ty_outcome.
+    METHODS process_return IMPORTING order TYPE ty_order items TYPE tt_items
                            RETURNING VALUE(r) TYPE ty_outcome.
     METHODS newer_change_exists IMPORTING order    TYPE ty_order
                                 RETURNING VALUE(r) TYPE abap_bool.
@@ -195,6 +204,7 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
         WHEN c_method-delete THEN VALUE #( status  = c_status-skipped                   " staging only
                                            message = `Deleted in Shopify - no SAP action` )
         WHEN c_method-cancel THEN cancel_so( id = order-ShopifyOrderId reason = order-CancelReason )
+        WHEN c_method-return THEN process_return( order = order items = order_items )   " [RETURN]
         ELSE VALUE #( status = c_status-error message = |Unknown method { order-Method }| ) ).
       MODIFY ENTITIES OF zi_shopify_hdr_mapping IN LOCAL MODE
         ENTITY ShopifyOrder
@@ -444,6 +454,104 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
     r = VALUE #( sales_order = lv_so status = c_status-waiting
                  message = |Cancel running for SO { lv_so }{ lv_reason }: invoice, delivery and items are reversed in the background| ).
   ENDMETHOD.
+  METHOD process_return.
+    " [RETURN] ReturnOrder message = Shopify refund (refund_line_items stored as lines).
+    " Creates a customer return WITH REFERENCE to the original sales order (CreateOrder, status S)
+    " in the background: I_CustomerReturnTP needs COMMIT ENTITIES, not allowed in this action.
+    " Return order type: zdb_ordtype_map channel SHOPIFY / method 'Return Order' (ReturnOrderType).
+    " SO item: found by the mapped SAP product (zdb_matl_map, same as the create).
+    IF order-SalesOrder IS NOT INITIAL.
+      r = VALUE #( sales_order = order-SalesOrder status = c_status-skipped
+                   message = |Return order { order-SalesOrder } already exists for this refund| ).
+      RETURN.
+    ENDIF.
+    IF order-SoStatus = c_status-waiting AND order-SoMessage CP 'Return running*'.
+      " already queued: never create a second return for the same refund
+      r = VALUE #( status = c_status-waiting message = order-SoMessage ).
+      RETURN.
+    ENDIF.
+    IF order-BaseSalesOrder IS INITIAL.
+      r = VALUE #( status = c_status-waiting
+                   message = `Waiting: the CreateOrder message has no sales order yet` ).
+      RETURN.
+    ENDIF.
+    IF order-ReturnOrderType IS INITIAL.
+      r = VALUE #( status = c_status-error
+                   message = `Return order type mapping missing (zdb_ordtype_map SHOPIFY / Return Order)` ).
+      RETURN.
+    ENDIF.
+    IF items IS INITIAL.
+      r = VALUE #( status = c_status-error message = `Refund has no line items` ).
+      RETURN.
+    ENDIF.
+    LOOP AT items INTO DATA(chk) WHERE Product IS INITIAL.
+      r = VALUE #( status = c_status-error
+                   message = |Material mapping missing for SKU { chk-Sku }| ).
+      RETURN.
+    ENDLOOP.
+
+    " Refunded quantity per SAP product
+    DATA lt_qty TYPE SORTED TABLE OF ty_qty WITH UNIQUE KEY product.
+    LOOP AT items INTO DATA(it) WHERE LineItemQuantity > 0.
+      ASSIGN lt_qty[ product = it-Product ] TO FIELD-SYMBOL(<q>).
+      IF sy-subrc = 0.
+        <q>-qty = <q>-qty + it-LineItemQuantity.
+      ELSE.
+        INSERT VALUE #( product = it-Product plant = it-Plant qty = it-LineItemQuantity ) INTO TABLE lt_qty.
+      ENDIF.
+    ENDLOOP.
+    IF lt_qty IS INITIAL.
+      r = VALUE #( status = c_status-error message = `Refund has no quantity to return` ).
+      RETURN.
+    ENDIF.
+
+    " Items of the original sales order (not rejected)
+    DATA(lv_vbeln) = CONV i_salesorder-salesorder(
+                       |{ condense( CONV string( order-BaseSalesOrder ) ) ALPHA = IN WIDTH = 10 }| ).
+    SELECT salesorderitem, product, orderquantity, orderquantityunit
+      FROM i_salesorderitem
+      WHERE salesorder = @lv_vbeln AND salesdocumentrjcnreason = @space
+      ORDER BY salesorderitem
+      INTO TABLE @DATA(lt_so_items).
+
+    " Refund quantity -> SO item(s) of that product (spills to the next item if needed)
+    DATA ls_job TYPE zcl_shopify_return_bgop=>ty_job.
+    LOOP AT lt_qty INTO DATA(q).
+      DATA(lv_open) = CONV decfloat34( q-qty ).
+      LOOP AT lt_so_items INTO DATA(si) WHERE product = q-product.
+        DATA(lv_take) = COND decfloat34( WHEN lv_open < si-orderquantity THEN lv_open
+                                         ELSE si-orderquantity ).
+        IF lv_take > 0.
+          APPEND VALUE #( so_item  = si-salesorderitem
+                          quantity = lv_take
+                          unit     = si-orderquantityunit ) TO ls_job-items.
+          lv_open = lv_open - lv_take.
+        ENDIF.
+        IF lv_open <= 0.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+      IF lv_open > 0.
+        r = VALUE #( status = c_status-error
+                     message = |Product { q-product }: refund quantity { q-qty } not open on SO { order-BaseSalesOrder }| ).
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+
+    ls_job-id           = order-ShopifyOrderId.
+    ls_job-updated_date = order-UpdatedDate.
+    ls_job-updated_time = order-UpdatedTime.
+    ls_job-sales_order  = order-BaseSalesOrder.
+    ls_job-return_type  = order-ReturnOrderType.
+    DELETE lcl_return_buffer=>gt_jobs WHERE id           = ls_job-id
+                                        AND updated_date = ls_job-updated_date
+                                        AND updated_time = ls_job-updated_time.
+    APPEND ls_job TO lcl_return_buffer=>gt_jobs.
+
+    r = VALUE #( status  = c_status-waiting
+                 message = |Return running for SO { order-BaseSalesOrder } ({ order-ReturnOrderType }, { lines( ls_job-items ) } item(s)) in the background| ).
+  ENDMETHOD.
+
   METHOD newer_change_exists.
     SELECT SINGLE @abap_true FROM zshopify_order
       WHERE id     = @order-ShopifyOrderId
@@ -1044,6 +1152,23 @@ CLASS lsc_zi_shopify_hdr_mapping IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
     CLEAR lcl_cancel_buffer=>gt_jobs.
+
+    " ================= [RETURN] create the customer returns in the background =================
+    " Registered here, executed by bgPF only after this LUW is committed.
+    LOOP AT lcl_return_buffer=>gt_jobs INTO DATA(ls_ret).
+      DATA(lv_reterr) = zcl_shopify_return_bgop=>start( ls_ret ).
+      IF lv_reterr IS NOT INITIAL.
+        DATA(lv_retmsg) = CONV zshopify_order-so_message( |Return could not be started: { lv_reterr }| ).
+        UPDATE zshopify_order
+          SET so_status  = 'E',
+              so_message = @lv_retmsg
+          WHERE id           = @ls_ret-id
+            AND method       = 'ReturnOrder'
+            AND updated_date = @ls_ret-updated_date
+            AND updated_time = @ls_ret-updated_time.
+      ENDIF.
+    ENDLOOP.
+    CLEAR lcl_return_buffer=>gt_jobs.
   ENDMETHOD.
 
 
@@ -1053,6 +1178,7 @@ CLASS lsc_zi_shopify_hdr_mapping IMPLEMENTATION.
     CLEAR lcl_edit_buffer=>gt_rows.
     CLEAR lcl_cancel_buffer=>gt_ids.
     CLEAR lcl_cancel_buffer=>gt_jobs.            " [CANCEL-BG]
+    CLEAR lcl_return_buffer=>gt_jobs.            " [RETURN]
   ENDMETHOD.
 
 ENDCLASS.
