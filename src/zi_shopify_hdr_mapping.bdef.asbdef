@@ -21,6 +21,9 @@ static action deleteOrder parameter ZA_SHOPIFY_DELETE_ORDER;
 static action editOrder deep parameter ZA_SHOPIFY_EDIT_ORDER;
 
   static action cancelOrder parameter ZA_SHOPIFY_CANCEL_ORDER;
+
+  // [UPDATE-API] name / address / phone of sold-to and bill-to, table + sales order in one call
+  static action updateOrder parameter ZA_SHOPIFY_UPDATE_ORDER;
   // Keys
   field ( readonly ) ShopifyOrderId, Method, UpdatedDate, UpdatedTime;
 

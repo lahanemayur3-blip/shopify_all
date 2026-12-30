@@ -39,6 +39,23 @@
 "      the reversal's message. Rejection reason now comes from
 "      zcl_shopify_order_reversal=>gc_rejection_reason (one place for both classes).
 "      All changes for this point are marked [CANCEL-BG].
+"  12. (28.12) [EDIT-V2] editOrder for Shopify's order_edit webhook (CPI maps it):
+"      - items found by Shopify line item id (LineItemId) + Delta (change, not total);
+"        new lines keep the REAL Shopify line item id; unknown id -> CPI must send Sku
+"      - repeated webhook (same EditId) is ignored (table ZSHOPIFY_EDT_LOG)
+"      - old format (Sku + Quantity = new total) still works
+"      - sales order items matched by SKU (customer material), one SO item per SKU, new
+"        items with MaterialByCustomer + optional ZSEL / ZDIS (from file 36)
+"      All changes for this point are marked [EDIT-V2].
+"  13. (28.12) [EDIT-V2b] change_so_items: new SO items are created BEFORE their ZSEL / ZDIS
+"      price elements in the same EML statement (price first caused the short dump).
+"  14. (29.12) [EDIT-V2c] price / discount of EXISTING sales order items are updated too:
+"      ZSEL / ZDIS of the kept item get the Price / Discount of the order line (when not 0).
+"      The filled condition line is changed; if the item has none, it is created.
+"  15. (29.12) [UPDATE-API] static action updateOrder: name / address / phone / e-mail of
+"      sold-to (CustDef*) and bill-to (Billing*) in ONE call: sales order first, then the
+"      CreateOrder rows. Empty fields keep the old value. Only changed fields are sent to SAP.
+"      Sold-to OK + bill-to failed: only the sold-to fields are stored, status E.
 " Everything else is your code unchanged.
 " =====================================================================================
 CLASS lcl_delete_buffer DEFINITION FINAL.
@@ -63,6 +80,8 @@ CLASS lcl_edit_buffer DEFINITION FINAL.
   PUBLIC SECTION.
     " Changed + new rows of a CreateOrder message prepared by editOrder; written by the saver
     CLASS-DATA gt_rows TYPE STANDARD TABLE OF zshopify_order WITH EMPTY KEY.
+    " [EDIT-V2] processed Shopify order_edit ids (duplicate webhook protection)
+    CLASS-DATA gt_log  TYPE STANDARD TABLE OF zshopify_edt_log WITH EMPTY KEY.
 ENDCLASS.
 
 CLASS lcl_return_buffer DEFINITION FINAL.
@@ -90,7 +109,9 @@ CLASS lhc_shopifyorder DEFINITION INHERITING FROM cl_abap_behavior_handler.
       " >>> Rejection reason for cancel (and edit quantity 0). Change it ONLY here. <<<
       " [CANCEL-BG] one place for the rejection reason: ZCL_SHOPIFY_ORDER_REVERSAL
       c_reject_reason TYPE c LENGTH 2 VALUE zcl_shopify_order_reversal=>gc_rejection_reason,
-      c_edit_changes_so TYPE abap_bool VALUE abap_true.   " editOrder also changes the sales order
+      c_edit_changes_so TYPE abap_bool VALUE abap_true,   " editOrder also changes the sales order
+      c_cond_sel        TYPE c LENGTH 4 VALUE 'ZSEL',     " [EDIT-V2] item price    (same as create)
+      c_cond_dis        TYPE c LENGTH 4 VALUE 'ZDIS'.     " [EDIT-V2] item discount (same as create)
     TYPES:
       ty_order TYPE STRUCTURE FOR READ RESULT zi_shopify_hdr_mapping\\ShopifyOrder,
       tt_items TYPE TABLE FOR READ RESULT zi_shopify_hdr_mapping\\ShopifyOrder\_Item,
@@ -120,6 +141,8 @@ CLASS lhc_shopifyorder DEFINITION INHERITING FROM cl_abap_behavior_handler.
       IMPORTING keys FOR ACTION ShopifyOrder~editOrder.
     METHODS cancelOrder FOR MODIFY
       IMPORTING keys FOR ACTION ShopifyOrder~cancelOrder.
+    METHODS updateOrder FOR MODIFY                                     " [UPDATE-API]
+      IMPORTING keys FOR ACTION ShopifyOrder~updateOrder.
     METHODS cancel_so IMPORTING id       TYPE zshopify_order-id
                                 reason   TYPE clike OPTIONAL
                       RETURNING VALUE(r) TYPE ty_outcome.
@@ -127,6 +150,7 @@ CLASS lhc_shopifyorder DEFINITION INHERITING FROM cl_abap_behavior_handler.
                            RETURNING VALUE(r) TYPE ty_outcome.
     METHODS change_so_items IMPORTING sales_order TYPE clike
                                       items       TYPE tt_items
+                                      full        TYPE abap_bool DEFAULT abap_false   " [EDIT-V2]
                             RETURNING VALUE(r)    TYPE ty_outcome.
     METHODS process_update IMPORTING order    TYPE ty_order
                            RETURNING VALUE(r) TYPE ty_outcome.
@@ -304,80 +328,231 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
     r = change_so_items( sales_order = order-BaseSalesOrder items = items ).
   ENDMETHOD.
 
+  " [EDIT-V2] whole method from file 36: SO items matched by SKU
   METHOD change_so_items.
-    " items = the COMPLETE target state of the order (all lines). SKU on several lines -> summed.
+    " Sales order items are matched by SKU (customer material number = MaterialByCustomer),
+    " the same way create builds them: one SO item per SKU.
+    "   full = abap_true  (editOrder)      : items = COMPLETE line list of the order; open SO items
+    "                                        that belong to no SKU of the order are rejected
+    "   full = abap_false (EditOrder record): only the SKUs sent are touched
+    TYPES: BEGIN OF ty_tgt,
+             sku      TYPE c LENGTH 35,
+             product  TYPE c LENGTH 40,
+             plant    TYPE c LENGTH 4,
+             qty      TYPE decfloat34,
+             price    TYPE decfloat34,
+             discount TYPE decfloat34,
+           END OF ty_tgt.
+    DATA target    TYPE STANDARD TABLE OF ty_tgt WITH EMPTY KEY.
+    DATA additions TYPE STANDARD TABLE OF ty_tgt WITH EMPTY KEY.
+    DATA claimed   TYPE SORTED TABLE OF string WITH UNIQUE KEY table_line.
+    DATA lv_vbeln  TYPE i_salesordertp-SalesOrder.
+    DATA first     TYPE abap_bool.
+    DATA lv_noprc  TYPE i.
+
     LOOP AT items INTO DATA(chk) WHERE Product IS INITIAL OR Plant IS INITIAL.
       r = VALUE #( sales_order = sales_order status = c_status-error
                    message = |Material or plant mapping missing for SKU { chk-Sku }| ).
       RETURN.
     ENDLOOP.
-    " Target state: total current quantity per SAP product
-    DATA target TYPE SORTED TABLE OF ty_qty WITH UNIQUE KEY product.
+
+    " Target state per SKU (a SKU on several lines -> quantities added up)
     LOOP AT items INTO DATA(it).
-      ASSIGN target[ product = it-Product ] TO FIELD-SYMBOL(<t>).
+      READ TABLE target ASSIGNING FIELD-SYMBOL(<t>) WITH KEY sku = it-Sku.
       IF sy-subrc = 0.
         <t>-qty = <t>-qty + it-LineItemQuantity.
+        IF <t>-price = 0.
+          <t>-price    = CONV decfloat34( it-CurrentTotalPrice ).
+          <t>-discount = CONV decfloat34( it-CurrentTotalDiscounts ).
+        ENDIF.
       ELSE.
-        INSERT VALUE #( product = it-Product plant = it-Plant qty = it-LineItemQuantity ) INTO TABLE target.
+        APPEND VALUE #( sku      = it-Sku
+                        product  = it-Product
+                        plant    = it-Plant
+                        qty      = it-LineItemQuantity
+                        price    = CONV decfloat34( it-CurrentTotalPrice )
+                        discount = CONV decfloat34( it-CurrentTotalDiscounts ) ) TO target.
       ENDIF.
     ENDLOOP.
+
     " I_SalesOrderTP needs the internal number with leading zeros (74 -> 0000000074)
-    DATA lv_vbeln TYPE i_salesordertp-SalesOrder.
     lv_vbeln = |{ condense( CONV string( sales_order ) ) ALPHA = IN WIDTH = 10 }|.
     READ ENTITIES OF i_salesordertp
-      ENTITY SalesOrder BY \_Item
-        FIELDS ( Product RequestedQuantity SalesDocumentRjcnReason )
+      ENTITY SalesOrder
+        FIELDS ( TransactionCurrency )
         WITH VALUE #( ( SalesOrder = lv_vbeln ) )
-      RESULT DATA(so_items)
+        RESULT DATA(so_hdr)
+      ENTITY SalesOrder BY \_Item
+        FIELDS ( Product MaterialByCustomer RequestedQuantity SalesDocumentRjcnReason )
+        WITH VALUE #( ( SalesOrder = lv_vbeln ) )
+        RESULT DATA(so_items)
       FAILED DATA(read_failed).
-    IF read_failed IS NOT INITIAL.
+    IF read_failed IS NOT INITIAL OR so_hdr IS INITIAL.
       r = VALUE #( sales_order = sales_order status = c_status-error
                    message = |Sales order { sales_order } could not be read| ).
       RETURN.
     ENDIF.
-    DATA updates   TYPE TABLE FOR UPDATE i_salesordertp\\SalesOrderItem.
-    DATA additions TYPE STANDARD TABLE OF ty_qty WITH EMPTY KEY.
-    DATA first     TYPE abap_bool.
+    SORT so_items BY SalesOrderItem.
+    DATA(lv_curr) = so_hdr[ 1 ]-TransactionCurrency.
+
+    " [EDIT-V2c] current price elements of all items (to change ZSEL / ZDIS of kept items)
+    READ ENTITIES OF i_salesordertp
+      ENTITY SalesOrderItem BY \_ItemPricingElement
+        FIELDS ( ConditionType ConditionRateAmount )
+        WITH VALUE #( FOR s0 IN so_items ( %tky = s0-%tky ) )
+        RESULT DATA(so_prices)
+      FAILED DATA(prc_failed).
+
+    DATA updates    TYPE TABLE FOR UPDATE i_salesordertp\\SalesOrderItem.
+    DATA cand       LIKE so_items.
+    DATA new_prices TYPE TABLE FOR CREATE i_salesordertp\\SalesOrderItem\_ItemPricingElement.
+    " [EDIT-V2c][CHECK] entity alias of the price element in the I_SalesOrderTP BDEF
+    DATA price_upd  TYPE TABLE FOR UPDATE i_salesordertp\\SalesOrderItemPricingElement.
+    DATA lv_pcnt    TYPE i.
+
     LOOP AT target INTO DATA(t).
-      first = abap_true.
-      LOOP AT so_items INTO DATA(si) WHERE Product = t-product AND SalesDocumentRjcnReason IS INITIAL.
-        IF first = abap_true AND t-qty > 0.
-          IF si-RequestedQuantity <> t-qty.
-            APPEND VALUE #( %tky = si-%tky
-                            RequestedQuantity = t-qty
-                            %control-RequestedQuantity = if_abap_behv=>mk-on ) TO updates.
+      " a) open SO items that carry this SKU
+      cand = VALUE #( FOR s IN so_items WHERE ( MaterialByCustomer = t-sku AND SalesDocumentRjcnReason IS INITIAL ) ( s ) ).
+      " b) none: one old open item WITHOUT SKU and with the same material (made before this fix)
+      IF cand IS INITIAL.
+        LOOP AT so_items INTO DATA(old) WHERE MaterialByCustomer IS INITIAL
+                                          AND Product = t-product
+                                          AND SalesDocumentRjcnReason IS INITIAL.
+          IF NOT line_exists( claimed[ table_line = CONV string( old-SalesOrderItem ) ] ).
+            APPEND old TO cand.
+            EXIT.
           ENDIF.
+        ENDLOOP.
+      ENDIF.
+
+      first = abap_true.
+      LOOP AT cand INTO DATA(si).
+        INSERT CONV string( si-SalesOrderItem ) INTO TABLE claimed.
+        IF first = abap_true AND t-qty > 0.
+          " keep this item: new quantity, and fill the SKU if it is missing
+          IF si-RequestedQuantity <> t-qty OR si-MaterialByCustomer IS INITIAL.
+            APPEND VALUE #( %tky                        = si-%tky
+                            RequestedQuantity           = t-qty
+                            MaterialByCustomer          = t-sku
+                            %control-RequestedQuantity  = if_abap_behv=>mk-on
+                            %control-MaterialByCustomer = COND #( WHEN si-MaterialByCustomer IS INITIAL
+                                                                  THEN if_abap_behv=>mk-on
+                                                                  ELSE if_abap_behv=>mk-off ) ) TO updates.
+          ENDIF.
+          " [EDIT-V2c] price (ZSEL) and discount (ZDIS) of this item, when sent (not 0)
+          DO 2 TIMES.
+            DATA(lv_ctype) = COND string( WHEN sy-index = 1 THEN c_cond_sel ELSE c_cond_dis ).
+            DATA(lv_amt)   = COND decfloat34( WHEN sy-index = 1 THEN t-price ELSE t-discount ).
+            IF lv_amt = 0.
+              CONTINUE.
+            ENDIF.
+            " the filled condition line of that type; else the first (empty) one
+            CLEAR lv_pcnt.
+            DATA(lv_found) = abap_false.
+            LOOP AT so_prices INTO DATA(pe)
+                 WHERE SalesOrder = si-SalesOrder AND SalesOrderItem = si-SalesOrderItem
+                   AND ConditionType = lv_ctype.
+              IF pe-ConditionRateAmount <> 0 OR lv_found = abap_false.
+                DATA(pe_use) = pe.
+                lv_found = abap_true.
+                IF pe-ConditionRateAmount <> 0.
+                  EXIT.
+                ENDIF.
+              ENDIF.
+            ENDLOOP.
+            IF lv_found = abap_true.
+              IF abs( pe_use-ConditionRateAmount ) <> lv_amt.
+                APPEND VALUE #( %tky                         = pe_use-%tky
+                                ConditionRateAmount          = lv_amt
+                                %control-ConditionRateAmount = if_abap_behv=>mk-on ) TO price_upd.
+              ENDIF.
+            ELSE.
+              " no condition line of that type yet -> create it on the existing item
+              APPEND VALUE #( %tky    = si-%tky
+                              %target = VALUE #( ( %cid                = |P_{ si-SalesOrderItem }_{ lv_ctype }|
+                                                   ConditionType       = lv_ctype
+                                                   ConditionRateAmount = lv_amt
+                                                   ConditionCurrency   = lv_curr ) ) ) TO new_prices.
+            ENDIF.
+          ENDDO.
         ELSE.
-          " quantity 0 in Shopify, or a second SO item for the same product
+          " quantity 0, or a second SO item for the same SKU
           APPEND VALUE #( %tky = si-%tky
                           SalesDocumentRjcnReason = c_reject_reason
                           %control-SalesDocumentRjcnReason = if_abap_behv=>mk-on ) TO updates.
         ENDIF.
         first = abap_false.
       ENDLOOP.
-      IF first = abap_true AND t-qty > 0.     " product not on the SO yet
+      IF first = abap_true AND t-qty > 0.     " SKU not on the SO yet
         APPEND t TO additions.
       ENDIF.
     ENDLOOP.
-    IF updates IS INITIAL AND additions IS INITIAL.
+
+    " Complete list: open SO items that belong to no SKU of the order -> reject
+    IF full = abap_true.
+      LOOP AT so_items INTO DATA(rest) WHERE SalesDocumentRjcnReason IS INITIAL.
+        IF NOT line_exists( claimed[ table_line = CONV string( rest-SalesOrderItem ) ] ).
+          APPEND VALUE #( %tky = rest-%tky
+                          SalesDocumentRjcnReason = c_reject_reason
+                          %control-SalesDocumentRjcnReason = if_abap_behv=>mk-on ) TO updates.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+
+    IF updates IS INITIAL AND additions IS INITIAL AND price_upd IS INITIAL AND new_prices IS INITIAL.
       r = VALUE #( sales_order = sales_order status = c_status-skipped
                    message = |No item change against sales order { sales_order }| ).
       RETURN.
     ENDIF.
-    DATA new_items TYPE TABLE FOR CREATE i_salesordertp\\SalesOrder\_Item.
+
+    " New items: one per SKU, with the SKU as customer material; ZSEL / ZDIS only if sent
+    DATA new_items  TYPE TABLE FOR CREATE i_salesordertp\\SalesOrder\_Item.
+    DATA lv_n       TYPE i.
     IF additions IS NOT INITIAL.
-      new_items = VALUE #( ( SalesOrder = lv_vbeln
-                             %target    = VALUE #( FOR a IN additions INDEX INTO idx
-                                                   ( %cid              = |ADD_{ idx }|
-                                                     Product           = a-product
-                                                     RequestedQuantity = a-qty
-                                                     Plant             = a-plant ) ) ) ).
+      APPEND VALUE #( SalesOrder = lv_vbeln ) TO new_items ASSIGNING FIELD-SYMBOL(<ni>).
+      LOOP AT additions INTO DATA(a).
+        lv_n = lv_n + 1.
+        DATA(lv_cid) = |ADD_{ lv_n }|.
+        APPEND VALUE #( %cid               = lv_cid
+                        Product            = a-product
+                        RequestedQuantity  = a-qty
+                        Plant              = a-plant
+                        MaterialByCustomer = a-sku ) TO <ni>-%target.
+        IF a-price <> 0 OR a-discount <> 0.
+          APPEND VALUE #( %cid_ref = lv_cid ) TO new_prices ASSIGNING FIELD-SYMBOL(<np>).
+          IF a-price <> 0.
+            APPEND VALUE #( %cid                = |{ lv_cid }_SEL|
+                            ConditionType       = c_cond_sel
+                            ConditionRateAmount = a-price
+                            ConditionCurrency   = lv_curr ) TO <np>-%target.
+          ENDIF.
+          IF a-discount <> 0.
+            APPEND VALUE #( %cid                = |{ lv_cid }_DIS|
+                            ConditionType       = c_cond_dis
+                            ConditionRateAmount = a-discount
+                            ConditionCurrency   = lv_curr ) TO <np>-%target.
+          ENDIF.
+        ELSE.
+          lv_noprc = lv_noprc + 1.
+        ENDIF.
+      ENDLOOP.
     ENDIF.
+
+    " [EDIT-V2b] Order matters: EML runs the operations in the order written, and a %cid_ref
+    " can only point to an instance created BEFORE it. So: 1) create the new items (%cid ADD_n),
+    " 2) update existing items, 3) create the price elements of the new items (%cid_ref ADD_n).
+    " (Before: prices came first and pointed to items that did not exist yet -> short dump.)
     MODIFY ENTITIES OF i_salesordertp
+      ENTITY SalesOrder
+        CREATE BY \_Item
+          FIELDS ( Product RequestedQuantity Plant MaterialByCustomer ) WITH new_items
       ENTITY SalesOrderItem
         UPDATE FROM updates
-      ENTITY SalesOrder
-        CREATE BY \_Item FIELDS ( Product RequestedQuantity Plant ) WITH new_items
+        CREATE BY \_ItemPricingElement
+          FIELDS ( ConditionType ConditionRateAmount ConditionCurrency ) WITH new_prices
+      " [EDIT-V2c][CHECK] same alias as in DATA price_upd
+      ENTITY SalesOrderItemPricingElement
+        UPDATE FROM price_upd
       FAILED DATA(failed_so)
       REPORTED DATA(reported_so).
     IF failed_so IS NOT INITIAL.
@@ -386,7 +561,9 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
                                             fallback = |Change of sales order { sales_order } failed| ) ).
     ELSE.
       r = VALUE #( sales_order = sales_order status = c_status-success
-                   message = |SO { sales_order } changed: { lines( updates ) } item(s) updated/rejected, { lines( additions ) } added| ).
+                   message = |SO { sales_order } changed: { lines( updates ) } item(s) updated/rejected, { lines( additions ) } added, | &&
+                             |{ lines( price_upd ) + lines( new_prices ) } price/discount line(s) set| &&
+                             COND string( WHEN lv_noprc > 0 THEN | ({ lv_noprc } without price: SAP pricing)| ) ).
     ENDIF.
   ENDMETHOD.
   METHOD process_update.
@@ -703,29 +880,242 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
     ENDLOOP.
   ENDMETHOD.
 
-  METHOD editOrder.
-    TYPES tt_db TYPE STANDARD TABLE OF zshopify_order WITH EMPTY KEY.
-    DATA lv_id    TYPE zshopify_order-id.
-    DATA lv_so    TYPE zshopify_order-sales_order.
-    DATA lv_max   TYPE zshopify_order-line_item_id.
-    DATA lv_error TYPE string.
-    DATA lt_db    TYPE tt_db.        " rows to write (changed + new)
-    DATA lt_view  TYPE STANDARD TABLE OF zi_shopify_item_mapping WITH EMPTY KEY.
-    DATA lt_tgt   TYPE tt_items.     " complete target state for the sales order
-    DATA ls_row   TYPE zshopify_order.
-    DATA lv_matnr TYPE zdb_matl_map-sap_matnr.
-    DATA lv_first TYPE abap_bool.
-    DATA lv_plant TYPE zi_shopify_item_mapping-Plant.
-    DATA lv_qty   TYPE zshopify_order-line_item_quantity.
-    DATA lv_msg   TYPE string.
-    DATA outcome  TYPE ty_outcome.
+  METHOD updateOrder.
+    " [UPDATE-API] POST .../ShopifyOrder/SAP__self.updateOrder
+    "   { "ShopifyOrderId": "6930302926907", "CustDefName": "...", "BillingCity": "...", ... }
+    " Changes the latest CreateOrder message of the ID in place (no UpdateOrder record).
+    " Order of work: 1) sales order (API_SALES_ORDER_SRV saves at once), 2) table rows (saver).
+    " The table only gets what SAP accepted, so both stay the same.
+    TYPES: BEGIN OF ty_fld,
+             name    TYPE string,
+             partner TYPE string,      " SP = sold-to, BP = bill-to, ALL = both (e-mail)
+           END OF ty_fld.
+    DATA lt_fld  TYPE STANDARD TABLE OF ty_fld WITH EMPTY KEY.
+    DATA lv_id   TYPE zshopify_order-id.
+    DATA lv_so   TYPE zshopify_order-sales_order.
+    DATA lv_err  TYPE string.
+    DATA lv_msg  TYPE string.
+    DATA lt_pf   TYPE string_table.
+    DATA lt_done TYPE string_table.
+    DATA lt_chg  TYPE STANDARD TABLE OF ty_fld WITH EMPTY KEY.
+    DATA upd     TYPE TABLE FOR UPDATE zi_shopify_hdr_mapping\\ShopifyOrder.
+    DATA ls_view TYPE zi_shopify_hdr_mapping.
+
+    lt_fld = VALUE #( partner = `SP`
+                      ( name = `CUSTDEFNAME` )         ( name = `CUSTDEFADDRESS1` )
+                      ( name = `CUSTDEFCITY` )         ( name = `CUSTDEFZIP` )
+                      ( name = `CUSTDEFPHONE` )        ( name = `CUSTDEFPROVINCECODE` )
+                      ( name = `CUSTDEFCOUNTRYCODE` )  ( name = `CUSTOMERPHONE` )
+                      partner = `BP`
+                      ( name = `BILLINGNAME` )         ( name = `BILLINGADDRESS1` )
+                      ( name = `BILLINGCITY` )         ( name = `BILLINGZIP` )
+                      ( name = `BILLINGPHONE` )        ( name = `BILLINGPROVINCECODE` )
+                      ( name = `BILLINGCOUNTRYCODE` )
+                      partner = `ALL`
+                      ( name = `CUSTOMEREMAIL` ) ).
 
     LOOP AT keys INTO DATA(key).
-      CLEAR: lv_id, lv_so, lv_max, lv_error, lt_db, lt_view, lt_tgt, outcome, lv_plant, lv_msg.
+      CLEAR: lv_id, lv_so, lv_err, lv_msg, lt_pf, lt_done, lt_chg, upd, ls_view.
       DATA(lv_in) = condense( CONV string( key-%param-ShopifyOrderId ) ).
 
       " ---- 1. Checks ------------------------------------------------------------------
-      IF lv_in IS INITIAL OR NOT matches( val = lv_in pcre = `\d+` ).
+      IF lv_in IS INITIAL OR NOT matches( val = lv_in pcre = `\d{1,20}` ).
+        lv_err = |Invalid Shopify order ID '{ lv_in }'|.
+      ELSE.
+        lv_id = lv_in.                                       " numc: adds leading zeros
+        SELECT * FROM zshopify_order WHERE id = @lv_id INTO TABLE @DATA(lt_all).
+        IF lt_all IS INITIAL.
+          lv_err = |Shopify order { lv_in } not found|.
+        ELSEIF line_exists( lt_all[ method = c_method-delete ] ).
+          lv_err = |Shopify order { lv_in } is deleted (DeleteOrder); it cannot be updated|.
+        ELSEIF line_exists( lt_all[ method = c_method-cancel ] ).
+          lv_err = |Shopify order { lv_in } is cancelled (CancelOrder); it cannot be updated|.
+        ELSEIF NOT line_exists( lt_all[ method = c_method-create ] ).
+          lv_err = |Shopify order { lv_in } has no CreateOrder record|.
+        ENDIF.
+      ENDIF.
+      IF lv_err IS NOT INITIAL.
+        APPEND VALUE #( %cid = key-%cid ) TO failed-shopifyorder.
+        APPEND VALUE #( %cid = key-%cid
+                        %msg = new_message_with_text( severity = if_abap_behv_message=>severity-error
+                                                      text     = lv_err ) ) TO reported-shopifyorder.
+        CONTINUE.
+      ENDIF.
+
+      " ---- 2. Latest CreateOrder message and its current header data ------------------
+      SORT lt_all BY updated_date DESCENDING updated_time DESCENDING.
+      DATA(ls_hdr) = lt_all[ method = c_method-create ].
+      LOOP AT lt_all INTO DATA(ls_any) WHERE sales_order IS NOT INITIAL.
+        lv_so = ls_any-sales_order.
+        EXIT.
+      ENDLOOP.
+      SELECT SINGLE * FROM zi_shopify_hdr_mapping
+        WHERE ShopifyOrderId = @ls_hdr-id
+          AND Method         = @ls_hdr-method
+          AND UpdatedDate    = @ls_hdr-updated_date
+          AND UpdatedTime    = @ls_hdr-updated_time
+        INTO @ls_view.
+      IF sy-subrc <> 0.
+        APPEND VALUE #( %cid = key-%cid ) TO failed-shopifyorder.
+        APPEND VALUE #( %cid = key-%cid
+                        %msg = new_message_with_text( severity = if_abap_behv_message=>severity-error
+                                                      text     = |Order { lv_in }: header data not found in ZI_SHOPIFY_HDR_MAPPING (customer mapping missing?)| ) )
+          TO reported-shopifyorder.
+        CONTINUE.
+      ENDIF.
+
+      " ---- 3. Merge: a field counts only if it is sent (not empty) and differs ---------
+      APPEND VALUE #( ShopifyOrderId = ls_hdr-id
+                      Method         = ls_hdr-method
+                      UpdatedDate    = ls_hdr-updated_date
+                      UpdatedTime    = ls_hdr-updated_time ) TO upd ASSIGNING FIELD-SYMBOL(<u>).
+      LOOP AT lt_fld INTO DATA(f).
+        ASSIGN COMPONENT f-name OF STRUCTURE key-%param TO FIELD-SYMBOL(<new>).
+        ASSIGN COMPONENT f-name OF STRUCTURE ls_view   TO FIELD-SYMBOL(<old>).
+        IF <new> IS NOT ASSIGNED OR <old> IS NOT ASSIGNED.
+          CONTINUE.
+        ENDIF.
+        DATA(lv_new) = condense( CONV string( <new> ) ).
+        IF lv_new IS NOT INITIAL AND lv_new <> condense( CONV string( <old> ) ).
+          <old> = lv_new.                                    " merged data for the API
+          APPEND f TO lt_chg.
+        ENDIF.
+        UNASSIGN: <new>, <old>.
+      ENDLOOP.
+
+      IF lt_chg IS INITIAL.
+        APPEND VALUE #( %cid = key-%cid
+                        %msg = new_message_with_text( severity = if_abap_behv_message=>severity-information
+                                                      text     = |Order { lv_in }: name, address and phone already as sent, nothing changed| ) )
+          TO reported-shopifyorder.
+        CONTINUE.
+      ENDIF.
+
+      " ---- 4. Sales order: only the partners whose data changed -------------------------
+      IF lv_so IS NOT INITIAL.
+        IF line_exists( lt_chg[ partner = `SP` ] ) OR line_exists( lt_chg[ partner = `ALL` ] ).
+          APPEND `SP` TO lt_pf.
+        ENDIF.
+        IF line_exists( lt_chg[ partner = `BP` ] ) OR line_exists( lt_chg[ partner = `ALL` ] ).
+          APPEND `BP` TO lt_pf.
+        ENDIF.
+        NEW zcl_shopify_so_api( )->update_partner_addresses(
+          EXPORTING iv_sales_order = lv_so
+                    is_order       = ls_view
+                    it_partners    = lt_pf
+          IMPORTING ev_error       = lv_err
+                    et_done        = lt_done ).
+
+        IF lv_err IS NOT INITIAL AND lt_done IS INITIAL.
+          " SAP changed nothing -> table not changed either (caller may resend)
+          APPEND VALUE #( %cid = key-%cid ) TO failed-shopifyorder.
+          APPEND VALUE #( %cid = key-%cid
+                          %msg = new_message_with_text( severity = if_abap_behv_message=>severity-error
+                                                        text     = |Order { lv_in }, SO { lv_so }: { lv_err }| ) )
+            TO reported-shopifyorder.
+          CONTINUE.
+        ENDIF.
+        IF lv_err IS NOT INITIAL.
+          " Sold-to saved in SAP, bill-to refused: store only what SAP has (bill-to fields stay old)
+          DELETE lt_chg WHERE partner = `BP`.
+        ENDIF.
+      ENDIF.
+
+      " ---- 5. Table: only the stored fields, %control on -> saver writes all rows ---------
+      LOOP AT lt_chg INTO f.
+        ASSIGN COMPONENT f-name OF STRUCTURE ls_view TO FIELD-SYMBOL(<val>).
+        ASSIGN COMPONENT f-name OF STRUCTURE <u> TO FIELD-SYMBOL(<dst>).
+        ASSIGN COMPONENT f-name OF STRUCTURE <u>-%control TO FIELD-SYMBOL(<ctl>).
+        IF <val> IS ASSIGNED AND <dst> IS ASSIGNED AND <ctl> IS ASSIGNED.
+          <dst> = <val>.
+          <ctl> = if_abap_behv=>mk-on.
+        ENDIF.
+        UNASSIGN: <val>, <dst>, <ctl>.
+      ENDLOOP.
+
+      DATA(lv_when) = COND string( WHEN key-%param-UpdatedDate IS NOT INITIAL
+                                   THEN | (Shopify { key-%param-UpdatedDate } { key-%param-UpdatedTime })| ).
+      DATA(lv_fields) = REDUCE string( INIT t = `` FOR c IN lt_chg
+                                       NEXT t = COND #( WHEN t IS INITIAL THEN c-name ELSE |{ t }, { c-name }| ) ).
+      IF lv_so IS INITIAL.
+        lv_msg = |Updated { lines( lt_chg ) } field(s){ lv_when }; no sales order yet, it will be created with them|.
+      ELSEIF lv_err IS INITIAL.
+        lv_msg = |SO { lv_so }: { concat_lines_of( table = lt_pf sep = ` + ` ) } updated{ lv_when }|.
+        <u>-SoStatus  = c_status-success.
+        <u>-%control-SoStatus = if_abap_behv=>mk-on.
+      ELSE.
+        lv_msg = |SO { lv_so }: sold-to updated, bill-to NOT updated{ lv_when }: { lv_err }|.
+        <u>-SoStatus  = c_status-error.
+        <u>-%control-SoStatus = if_abap_behv=>mk-on.
+      ENDIF.
+      IF lv_so IS NOT INITIAL.
+        <u>-SoMessage = lv_msg.
+        <u>-%control-SoMessage = if_abap_behv=>mk-on.
+      ENDIF.
+
+      MODIFY ENTITIES OF zi_shopify_hdr_mapping IN LOCAL MODE
+        ENTITY ShopifyOrder
+          UPDATE FROM upd
+        FAILED DATA(upd_failed).
+      IF upd_failed IS NOT INITIAL.
+        APPEND VALUE #( %cid = key-%cid ) TO failed-shopifyorder.
+        APPEND VALUE #( %cid = key-%cid
+                        %msg = new_message_with_text( severity = if_abap_behv_message=>severity-error
+                                                      text     = |Order { lv_in }: table could not be updated ({ lv_msg })| ) )
+          TO reported-shopifyorder.
+        CONTINUE.
+      ENDIF.
+
+      APPEND VALUE #( %cid = key-%cid
+                      %msg = new_message_with_text(
+                               severity = COND #( WHEN lv_err IS NOT INITIAL
+                                                  THEN if_abap_behv_message=>severity-warning
+                                                  ELSE if_abap_behv_message=>severity-success )
+                               text     = |Order { lv_in }: { lv_msg }. Fields: { lv_fields }| ) )
+        TO reported-shopifyorder.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD editOrder.
+    " [EDIT-V2] Edits the SAME CreateOrder message (no EditOrder record) and its sales order.
+    " Body (CPI maps Shopify's order_edit webhook to this):
+    "   { "ShopifyOrderId": "6930307383355",        <- order_edit.order_id
+    "     "EditId":         "176576987195",         <- order_edit.id (duplicate protection)
+    "     "_Items": [ { "LineItemId": "19036119695419", "Delta": 1,     <- additions: +delta
+    "                   "Sku": "...", "Price": 0, "Discount": 0 } ] }   <- removals:  -delta
+    " Per item:
+    "   LineItemId sent : line found by Shopify line item id, new quantity = old + Delta.
+    "                     Id not in the order yet = new line; then Sku is required (Price optional).
+    "   no LineItemId   : old format, Sku + Quantity = new total quantity.
+    TYPES tt_db TYPE STANDARD TABLE OF zshopify_order WITH EMPTY KEY.
+    DATA lv_id     TYPE zshopify_order-id.
+    DATA lv_edit   TYPE zshopify_edt_log-edit_id.
+    DATA lv_line   TYPE zshopify_order-line_item_id.
+    DATA lv_so     TYPE zshopify_order-sales_order.
+    DATA lv_max    TYPE zshopify_order-line_item_id.
+    DATA lv_error  TYPE string.
+    DATA lt_db     TYPE tt_db.        " rows to write (changed + new)
+    DATA lt_view   TYPE STANDARD TABLE OF zi_shopify_item_mapping WITH EMPTY KEY.
+    DATA lt_tgt    TYPE tt_items.     " complete target state for the sales order
+    DATA ls_row    TYPE zshopify_order.
+    DATA lv_matnr  TYPE zdb_matl_map-sap_matnr.
+    DATA lv_first  TYPE abap_bool.
+    DATA lv_chg    TYPE abap_bool.
+    DATA lv_plant  TYPE zi_shopify_item_mapping-Plant.
+    DATA lv_qty    TYPE zshopify_order-line_item_quantity.
+    DATA lv_newqty TYPE i.
+    DATA lv_sku    TYPE zshopify_order-sku.
+    DATA lv_msg    TYPE string.
+    DATA lv_done   TYPE abap_bool.
+    DATA outcome   TYPE ty_outcome.
+
+    LOOP AT keys INTO DATA(key).
+      CLEAR: lv_id, lv_edit, lv_so, lv_max, lv_error, lt_db, lt_view, lt_tgt, outcome, lv_plant, lv_msg.
+      DATA(lv_in) = condense( CONV string( key-%param-ShopifyOrderId ) ).
+      lv_edit     = condense( CONV string( key-%param-EditId ) ).
+
+      " ---- 1. Checks ------------------------------------------------------------------
+      IF lv_in IS INITIAL OR NOT matches( val = lv_in pcre = `\d{1,20}` ).
         lv_error = |Invalid Shopify order ID '{ lv_in }'|.
       ELSEIF key-%param-_items IS INITIAL.
         lv_error = `No items sent (_Items is empty)`.
@@ -736,19 +1126,50 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
           lv_error = |Shopify order { lv_in } not found|.
         ELSEIF line_exists( lt_all[ method = c_method-delete ] ).
           lv_error = |Shopify order { lv_in } is deleted (DeleteOrder); it cannot be edited|.
+        ELSEIF line_exists( lt_all[ method = c_method-cancel ] ).
+          lv_error = |Shopify order { lv_in } is cancelled (CancelOrder); it cannot be edited|.
         ELSEIF NOT line_exists( lt_all[ method = c_method-create ] ).
           lv_error = |Shopify order { lv_in } has no CreateOrder record|.
         ELSE.
           LOOP AT key-%param-_items INTO DATA(chk).
-            IF chk-sku IS INITIAL OR chk-quantity < 0.
-              lv_error = `Every item needs a SKU and a quantity of 0 or more`.
-              EXIT.
+            IF chk-LineItemId IS NOT INITIAL.
+              " delta format
+              IF NOT matches( val = condense( CONV string( chk-LineItemId ) ) pcre = `\d{1,20}` ).
+                lv_error = |Invalid LineItemId '{ chk-LineItemId }'|.
+              ELSEIF chk-Delta = 0.
+                lv_error = |LineItemId { chk-LineItemId }: Delta is 0 or missing|.
+              ELSEIF REDUCE i( INIT n = 0 FOR x IN key-%param-_items
+                               WHERE ( LineItemId = chk-LineItemId ) NEXT n = n + 1 ) > 1.
+                lv_error = |LineItemId { chk-LineItemId } is sent twice; send one Delta per line|.
+              ENDIF.
+            ELSE.
+              " old format
+              IF chk-Sku IS INITIAL OR chk-Quantity < 0.
+                lv_error = `Every item needs LineItemId + Delta, or Sku + Quantity (0 or more)`.
+              ELSEIF REDUCE i( INIT n = 0 FOR x IN key-%param-_items
+                               WHERE ( Sku = chk-Sku AND LineItemId IS INITIAL ) NEXT n = n + 1 ) > 1.
+                lv_error = |SKU { chk-Sku } is sent twice; send it once with the total quantity|.
+              ENDIF.
             ENDIF.
-            IF REDUCE i( INIT n = 0 FOR x IN key-%param-_items WHERE ( sku = chk-sku ) NEXT n = n + 1 ) > 1.
-              lv_error = |SKU { chk-sku } is sent twice; send it once with the total quantity|.
+            IF lv_error IS NOT INITIAL.
               EXIT.
             ENDIF.
           ENDLOOP.
+        ENDIF.
+      ENDIF.
+
+      " ---- 1b. Same Shopify edit already processed? -> nothing to do (webhook sent twice)
+      IF lv_error IS INITIAL AND lv_edit IS NOT INITIAL.
+        CLEAR lv_done.
+        SELECT SINGLE @abap_true FROM zshopify_edt_log
+          WHERE edit_id = @lv_edit
+          INTO @lv_done.
+        IF lv_done = abap_true OR line_exists( lcl_edit_buffer=>gt_log[ edit_id = lv_edit ] ).
+          APPEND VALUE #( %cid = key-%cid
+                          %msg = new_message_with_text( severity = if_abap_behv_message=>severity-information
+                                                        text     = |Order { lv_in }: edit { lv_edit } was already processed, ignored| ) )
+            TO reported-shopifyorder.
+          CONTINUE.
         ENDIF.
       ENDIF.
 
@@ -781,30 +1202,86 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
 
         " ---- 3. Apply the request to the rows -------------------------------------------
         LOOP AT key-%param-_items INTO DATA(it).
-          IF line_exists( lt_msg[ sku = it-sku ] ).
-            " Existing SKU: first line gets the new total, any further line of the same SKU -> 0
+          CLEAR: lv_line, lv_sku.
+          IF it-LineItemId IS NOT INITIAL.
+            lv_line = condense( CONV string( it-LineItemId ) ).
+          ENDIF.
+
+          IF lv_line IS NOT INITIAL AND line_exists( lt_msg[ line_item_id = lv_line ] ).
+            " ---- a) Known Shopify line: old quantity + Delta
+            ASSIGN lt_msg[ line_item_id = lv_line ] TO FIELD-SYMBOL(<l>).
+            lv_newqty = <l>-line_item_quantity + it-Delta.
+            IF lv_newqty < 0.
+              lv_error = |Line { lv_line } (SKU { <l>-sku }): quantity { <l>-line_item_quantity } { it-Delta } would be below 0|.
+              EXIT.
+            ENDIF.
+            <l>-line_item_quantity        = lv_newqty.
+            <l>-line_item_fulfillable_qty = lv_newqty.
+            IF it-Price <> 0.
+              <l>-current_total_price = it-Price.
+            ENDIF.
+            IF it-Discount <> 0.
+              <l>-current_total_discounts = it-Discount.
+            ENDIF.
+            APPEND <l> TO lt_db.
+            ASSIGN lt_tgt[ Uuid = <l>-uuid ] TO FIELD-SYMBOL(<tl>).
+            IF sy-subrc = 0.
+              <tl>-LineItemQuantity      = <l>-line_item_quantity.
+              <tl>-CurrentTotalPrice     = <l>-current_total_price.
+              <tl>-CurrentTotalDiscounts = <l>-current_total_discounts.
+            ENDIF.
+
+          ELSEIF lv_line IS INITIAL AND line_exists( lt_msg[ sku = it-Sku ] ).
+            " ---- b) Old format, known SKU: first line gets the new total, further lines -> 0
             lv_first = abap_true.
-            LOOP AT lt_msg ASSIGNING FIELD-SYMBOL(<r>) WHERE sku = it-sku.
-              lv_qty = COND #( WHEN lv_first = abap_true THEN it-quantity ELSE 0 ).
+            LOOP AT lt_msg ASSIGNING FIELD-SYMBOL(<r>) WHERE sku = it-Sku.
+              lv_qty = COND #( WHEN lv_first = abap_true THEN it-Quantity ELSE 0 ).
+              lv_chg = xsdbool( <r>-line_item_quantity <> lv_qty ).
+              <r>-line_item_quantity        = lv_qty.
+              <r>-line_item_fulfillable_qty = lv_qty.
+              IF lv_first = abap_true AND it-Price <> 0
+                 AND CONV decfloat34( <r>-current_total_price ) <> it-Price.
+                <r>-current_total_price = it-Price.
+                lv_chg = abap_true.
+              ENDIF.
+              IF lv_first = abap_true AND it-Discount <> 0
+                 AND CONV decfloat34( <r>-current_total_discounts ) <> it-Discount.
+                <r>-current_total_discounts = it-Discount.
+                lv_chg = abap_true.
+              ENDIF.
               lv_first = abap_false.
-              IF <r>-line_item_quantity <> lv_qty.
-                <r>-line_item_quantity        = lv_qty.
-                <r>-line_item_fulfillable_qty = lv_qty.
+              IF lv_chg = abap_true.
                 APPEND <r> TO lt_db.
                 ASSIGN lt_tgt[ Uuid = <r>-uuid ] TO FIELD-SYMBOL(<t>).
                 IF sy-subrc = 0.
-                  <t>-LineItemQuantity = lv_qty.
+                  <t>-LineItemQuantity      = <r>-line_item_quantity.
+                  <t>-CurrentTotalPrice     = <r>-current_total_price.
+                  <t>-CurrentTotalDiscounts = <r>-current_total_discounts.
                 ENDIF.
               ENDIF.
             ENDLOOP.
-          ELSEIF it-quantity > 0.
-            " New SKU: new line in the SAME CreateOrder message
+
+          ELSE.
+            " ---- c) New line (unknown line id, or unknown SKU in the old format)
+            lv_qty = COND #( WHEN lv_line IS NOT INITIAL THEN it-Delta ELSE it-Quantity ).
+            IF lv_qty <= 0.
+              IF lv_line IS NOT INITIAL.
+                lv_error = |Line { lv_line } is not in order { lv_in }, so Delta { it-Delta } cannot be applied|.
+                EXIT.
+              ENDIF.
+              CONTINUE.                                         " old format: new SKU with 0
+            ENDIF.
+            IF it-Sku IS INITIAL.
+              lv_error = |Line { lv_line } is new in order { lv_in }: CPI must send its Sku (and Price)|.
+              EXIT.
+            ENDIF.
+            lv_sku = it-Sku.
             CLEAR lv_matnr.
             SELECT SINGLE sap_matnr FROM zdb_matl_map
-              WHERE channel = 'SHOPIFY' AND channel_matnr = @it-sku
+              WHERE channel = 'SHOPIFY' AND channel_matnr = @lv_sku
               INTO @lv_matnr.
             IF lv_matnr IS INITIAL.
-              lv_error = |No material mapping (zdb_matl_map) for SKU { it-sku }|.
+              lv_error = |No material mapping (zdb_matl_map) for SKU { lv_sku }|.
               EXIT.
             ENDIF.
             ls_row = lt_msg[ 1 ].                               " order/customer/address data
@@ -814,21 +1291,31 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
                 lv_error = `UUID could not be created`.
                 EXIT.
             ENDTRY.
-            lv_max = lv_max + 1.
-            ls_row-line_item_id              = lv_max.
-            ls_row-sku                       = it-sku.
-            ls_row-line_item_quantity        = it-quantity.
-            ls_row-line_item_fulfillable_qty = it-quantity.
-            CLEAR: ls_row-product_id, ls_row-current_total_price, ls_row-current_total_discounts.
+            IF lv_line IS NOT INITIAL.
+              ls_row-line_item_id = lv_line.                    " real Shopify line item id
+            ELSE.
+              lv_max = lv_max + 1.
+              ls_row-line_item_id = lv_max.                     " old format: no Shopify id known
+            ENDIF.
+            ls_row-sku                       = lv_sku.
+            ls_row-line_item_quantity        = lv_qty.
+            ls_row-line_item_fulfillable_qty = lv_qty.
+            CLEAR ls_row-product_id.
+            " Optional price / discount -> ZSEL / ZDIS on the new SO item; not sent -> SAP pricing
+            ls_row-current_total_price       = it-Price.
+            ls_row-current_total_discounts   = it-Discount.
             APPEND ls_row TO lt_db.
             APPEND ls_row TO lt_msg.
-            APPEND VALUE #( Uuid             = ls_row-uuid
-                            ShopifyOrderId   = ls_row-id
-                            Sku              = it-sku
-                            Product          = lv_matnr
-                            Plant            = lv_plant
-                            LineItemQuantity = it-quantity ) TO lt_tgt.
-          ENDIF.                                                " new SKU with 0 -> nothing to do
+            APPEND VALUE #( Uuid                  = ls_row-uuid
+                            ShopifyOrderId        = ls_row-id
+                            LineItemId            = ls_row-line_item_id
+                            Sku                   = lv_sku
+                            Product               = lv_matnr
+                            Plant                 = lv_plant
+                            LineItemQuantity      = lv_qty
+                            CurrentTotalPrice     = ls_row-current_total_price
+                            CurrentTotalDiscounts = ls_row-current_total_discounts ) TO lt_tgt.
+          ENDIF.
         ENDLOOP.
       ENDIF.
 
@@ -840,7 +1327,8 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
         CONTINUE.
       ENDIF.
 
-      IF lt_db IS INITIAL.
+      " Nothing changed in the table: still re-sync the sales order if there is one
+      IF lt_db IS INITIAL AND ( lv_so IS INITIAL OR c_edit_changes_so = abap_false ).
         APPEND VALUE #( %cid = key-%cid
                         %msg = new_message_with_text( severity = if_abap_behv_message=>severity-information
                                                       text     = |Order { lv_in }: quantities already as sent, nothing changed| ) )
@@ -848,11 +1336,11 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
         CONTINUE.
       ENDIF.
 
-      " ---- 4. (B) Change the sales order - leave out by setting c_edit_changes_so = abap_false
+      " ---- 4. Change the sales order - leave out by setting c_edit_changes_so = abap_false
       IF c_edit_changes_so = abap_true AND lv_so IS NOT INITIAL.
-        outcome = change_so_items( sales_order = lv_so items = lt_tgt ).
+        outcome = change_so_items( sales_order = lv_so items = lt_tgt full = abap_true ).
         IF outcome-status = c_status-error.
-          " SO not changed -> staging rows not changed either
+          " SO not changed -> staging rows not changed either, edit not logged (CPI may retry)
           APPEND VALUE #( %cid = key-%cid ) TO failed-shopifyorder.
           APPEND VALUE #( %cid = key-%cid
                           %msg = new_message_with_text( severity = if_abap_behv_message=>severity-error
@@ -861,8 +1349,13 @@ CLASS lhc_shopifyorder IMPLEMENTATION.
         ENDIF.
       ENDIF.
 
-      " ---- 5. Staging rows -> saver;  status/message on the CreateOrder message (also triggers the save)
+      " ---- 5. Staging rows + edit log -> saver; status/message on the CreateOrder message
       APPEND LINES OF lt_db TO lcl_edit_buffer=>gt_rows.
+      IF lv_edit IS NOT INITIAL.
+        APPEND VALUE #( edit_id  = lv_edit
+                        order_id = lv_id
+                        edited_at = utclong_current( ) ) TO lcl_edit_buffer=>gt_log.
+      ENDIF.
 
       IF lv_so IS INITIAL.
         lv_msg = |Edited { lines( lt_db ) } line(s); no sales order yet|.
@@ -1017,6 +1510,11 @@ CLASS lsc_zi_shopify_hdr_mapping IMPLEMENTATION.
     IF lcl_edit_buffer=>gt_rows IS NOT INITIAL.
       MODIFY zshopify_order FROM TABLE @lcl_edit_buffer=>gt_rows.
       CLEAR lcl_edit_buffer=>gt_rows.
+    ENDIF.
+    " [EDIT-V2] remember processed order_edit ids
+    IF lcl_edit_buffer=>gt_log IS NOT INITIAL.
+      MODIFY zshopify_edt_log FROM TABLE @lcl_edit_buffer=>gt_log.
+      CLEAR lcl_edit_buffer=>gt_log.
     ENDIF.
 
     " ================= ITEMS =================
@@ -1176,10 +1674,12 @@ CLASS lsc_zi_shopify_hdr_mapping IMPLEMENTATION.
   METHOD cleanup_finalize.
     CLEAR lcl_delete_buffer=>gt_ids.
     CLEAR lcl_edit_buffer=>gt_rows.
+    CLEAR lcl_edit_buffer=>gt_log.               " [EDIT-V2]
     CLEAR lcl_cancel_buffer=>gt_ids.
     CLEAR lcl_cancel_buffer=>gt_jobs.            " [CANCEL-BG]
     CLEAR lcl_return_buffer=>gt_jobs.            " [RETURN]
   ENDMETHOD.
 
 ENDCLASS.
+
 

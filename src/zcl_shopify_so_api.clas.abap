@@ -7,6 +7,9 @@
 "! Outbound arrangement: ZSHOPIFY_MAPPING / ZSHOP_SO_API_REST.
 "! 21.12: added update_partner_addresses, delete_sales_order, send, api_error,
 "!        partner_address_json; bill-to now uses BillingAddress1 (was CustDefAddress1).
+"! 29.12: [UPDATE-API] update_partner_addresses: optional it_partners (only these partner
+"!        functions, default SP + BP) and et_done (partner functions SAP really changed),
+"!        so the updateOrder action knows what to store when one partner fails.
 CLASS zcl_shopify_so_api DEFINITION PUBLIC FINAL CREATE PUBLIC.
 
   PUBLIC SECTION.
@@ -25,7 +28,9 @@ CLASS zcl_shopify_so_api DEFINITION PUBLIC FINAL CREATE PUBLIC.
     METHODS update_partner_addresses
       IMPORTING iv_sales_order TYPE clike
                 is_order       TYPE ty_header
-      EXPORTING ev_error       TYPE string.
+                it_partners    TYPE string_table OPTIONAL   " [UPDATE-API] e.g. SP only; empty = SP + BP
+      EXPORTING ev_error       TYPE string
+                et_done        TYPE string_table.           " [UPDATE-API] partners changed in SAP
 
     "! DeleteOrder: delete the sales order
     METHODS delete_sales_order
@@ -162,13 +167,15 @@ CLASS zcl_shopify_so_api IMPLEMENTATION.
 
 
   METHOD update_partner_addresses.
-    CLEAR ev_error.
+    CLEAR: ev_error, et_done.
     DATA(lv_so) = condense( CONV string( iv_sales_order ) ).
     DATA lt_pf   TYPE string_table.
     DATA lv_uri  TYPE string.
     DATA lv_code TYPE i.
     DATA lv_body TYPE string.
-    lt_pf = VALUE #( ( gc_pf_soldto ) ( gc_pf_billto ) ).
+    " [UPDATE-API] sold-to first, then bill-to; only the requested ones
+    lt_pf = COND #( WHEN it_partners IS INITIAL THEN VALUE #( ( gc_pf_soldto ) ( gc_pf_billto ) )
+                    ELSE it_partners ).
 
     TRY.
         LOOP AT lt_pf INTO DATA(lv_pf).
@@ -200,6 +207,7 @@ CLASS zcl_shopify_so_api IMPLEMENTATION.
             ev_error = |Partner { lv_pf }: { api_error( iv_code = lv_code iv_body = lv_body ) }|.
             RETURN.
           ENDIF.
+          APPEND lv_pf TO et_done.                          " [UPDATE-API] saved in SAP
         ENDLOOP.
 
       CATCH cx_http_dest_provider_error cx_web_http_client_error cx_web_message_error INTO DATA(lx).
@@ -565,4 +573,5 @@ ENDMETHOD.
   ENDMETHOD.
 
 ENDCLASS.
+
 

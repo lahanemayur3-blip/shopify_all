@@ -10,6 +10,7 @@ define behavior for ZC_SHOPIFY_HDR_MAPPING alias ShopifyOrder
 
   use action editOrder;
   use action cancelOrder;
+  use action updateOrder;
   use association _Item { create; }
 }
 

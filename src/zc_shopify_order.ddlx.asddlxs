@@ -21,12 +21,8 @@ annotate view ZC_SHOPIFY_ORDER with
   @UI.hidden: true
   Uuid;
 
-  @UI.lineItem: [ { position: 10 },
-                  { type: #FOR_ACTION, dataAction: 'createSalesOrder',
-                    label: 'Create Sales Order', invocationGrouping: #ISOLATED } ]
-  @UI.identification: [ { position: 10 },
-                        { type: #FOR_ACTION, dataAction: 'createSalesOrder',
-                          label: 'Create Sales Order', invocationGrouping: #ISOLATED } ]
+  @UI.lineItem: [ { position: 10 } ]
+  @UI.identification: [ { position: 10 } ]
   @UI.selectionField: [ { position: 10 } ]
   @EndUserText.label: 'Shopify Order ID'
   ShopifyOrderId;
@@ -39,7 +35,7 @@ annotate view ZC_SHOPIFY_ORDER with
 
   @UI: { lineItem: [ { position: 25 } ], selectionField: [ { position: 15 } ] }
   @EndUserText.label: 'Action'
-  ActionCategory;
+  actioncategory;
 
   @UI.lineItem: [ { position: 30 } ]
   @UI.identification: [ { position: 30 } ]
